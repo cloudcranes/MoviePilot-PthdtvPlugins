@@ -1,0 +1,16 @@
+{
+  "PthdtvSource": {
+    "name": "高清影视论坛源",
+    "description": "接入高清剧集网（PTHDTV）与高清电影网，支持 MoviePilot 手动搜索与订阅按需取种。",
+    "labels": "搜索,资源源,高清影视",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/CustomIndexer.png",
+    "author": "cloudcranes",
+    "level": 1,
+    "release": false,
+    "system_version": ">=3.3.0,<4",
+    "history": {
+      "v1.0.0": "初始版本：支持剧集站（UTF-8）与电影站（GBK）搜索、按媒体类型分流、缓存与限速、Cookie 失效检测、按需实时抓取签名附件并注入公共 Tracker（infohash 不变），支持磁力兜底。"
+    }
+  }
+}
