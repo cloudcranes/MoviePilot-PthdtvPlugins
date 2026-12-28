@@ -146,8 +146,8 @@ class TestParsers(unittest.TestCase):
         u_tv = m.search_first_url("https://10002.baidubaidu.win/", "末日地堡", "utf-8")
         self.assertEqual(u_tv, "https://10002.baidubaidu.win/search.php?mod=forum&srchtxt=%E6%9C%AB%E6%97%A5%E5%9C%B0%E5%A0%A1&searchsubmit=yes")
         self.assertEqual(m.discuz_page(0), 1)
-        self.assertEqual(m.discuz_page(1), 1)
-        self.assertEqual(m.discuz_page(2), 2)
+        self.assertEqual(m.discuz_page(1), 2)
+        self.assertEqual(m.discuz_page(2), 3)
         u2 = m.search_page_url("https://10000.baidubaidu.win", "3349", 2)
         self.assertEqual(
             u2,
@@ -202,10 +202,11 @@ class TestParsers(unittest.TestCase):
 class TestPluginContract(unittest.TestCase):
     """宿主接口契约与端到端模拟（Mock 网络层）。"""
 
-    def _plugin(self):
+    def _plugin(self, site_mode=False):
         p = m.PthdtvSource()
         p.init_plugin({
             "enabled": True,
+            "site_mode": site_mode,
             "cookie_tv": "abc_auth=xxx; abc_sid=111",
             "cookie_movie": "def_auth=yyy; def_sid=222",
             "prefer_torrent": True,
@@ -299,7 +300,7 @@ class TestPluginContract(unittest.TestCase):
         # 磁力兜底模式：Response 原始字节以 b'magnet:' 开头、无 JSON 引号
         p_prefer_off = self._plugin()
         p_prefer_off.init_plugin({
-            "enabled": True, "cookie_tv": "a=b", "prefer_torrent": False,
+            "enabled": True, "site_mode": False, "cookie_tv": "a=b", "prefer_torrent": False,
         })
         ti_html = 'magnet:?xt=urn:btih:27ddb62f5d57aec5bc98ab5bb1f2acb30a80fb24&amp;dn=hello&amp;xl=123'
 
@@ -380,6 +381,360 @@ class TestPluginContract(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.media_type, "application/x-bittorrent")
         self.assertTrue(m.is_valid_torrent_bytes(resp.body))
+
+
+class _FakeRow:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class _FakeSiteOper:
+    rows = []
+    next_id = 100
+
+    def __init__(self):
+        pass
+
+    @classmethod
+    def reset(cls):
+        cls.rows = []
+        cls.next_id = 100
+
+    def get_by_domain(self, domain):
+        for r in self.rows:
+            if r.domain == domain:
+                return r
+        return None
+
+    def add(self, **kw):
+        assert isinstance(kw, dict) and kw, "op.add 必须关键字参数"
+        if self.get_by_domain(kw["domain"]):
+            return False, "already exists"
+        kw.setdefault("is_active", True)
+        kw["id"] = _FakeSiteOper.next_id
+        _FakeSiteOper.next_id += 1
+        _FakeSiteOper.rows.append(_FakeRow(**kw))
+        return True, "新增站点成功"
+
+    def update(self, sid, payload):
+        for r in self.rows:
+            if r.id == sid:
+                for k, v in payload.items():
+                    setattr(r, k, v)
+                return r
+        return None
+
+    def list(self):
+        return list(self.rows)
+
+
+class _FakeSitesHelper:
+    added = {}
+
+    def add_indexer(self, domain, indexer):
+        _FakeSitesHelper.added[domain] = dict(indexer)
+        return True
+
+    def get_indexers(self):
+        out = []
+        for r in _FakeSiteOper.rows:
+            if not r.is_active:
+                continue
+            cfg = dict(_FakeSitesHelper.added.get(r.domain) or {})
+            cfg.update({"id": r.id, "name": r.name, "cookie": r.cookie, "is_active": r.is_active, "pri": r.pri, "url": r.url})
+            out.append(cfg)
+        return out
+
+
+class _FakeIndexerModule:
+    _ORIG = staticmethod(lambda url: "m-team.cc" if "m-team" in str(url) else "baidubaidu.win")
+
+    @staticmethod
+    def get_site_domain(url):
+        return _FakeIndexerModule._ORIG(url)
+
+
+class _FakeConfigService:
+    values = {}
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def set(self, key, value):
+        self.values[key] = value
+        return True
+
+
+def _pg_html(page_links, body_lis=""):
+    links = "".join(
+        f'<a href="search.php?mod=forum&amp;searchid=3549&amp;page={p}">{p}</a>' if p != "last" else
+        f'<a href="search.php?mod=forum&amp;searchid=3549&amp;page={p}" class="last">... {p}</a>'
+        for p in page_links
+    )
+    return f'<div class="pg">{links}<label>共 {page_links[-1]} 页</label></div>{body_lis}'
+
+
+class TestSiteMode(unittest.TestCase):
+    """站点管理模式离线测试（使用内存假 SiteOper / SitesHelper / IndexerModule）。"""
+
+    def setUp(self):
+        m._ACTIVE_PLUGIN = None
+        m._EXTRA_DOMAIN_HOSTS.clear()
+        m._restore_domain_hook()
+        _FakeSiteOper.reset()
+        _FakeSitesHelper.added = {}
+        _FakeConfigService.values = {"IndexerSites": [1, 5, 6, 7, 8, 7, 3, 91001, 91002], "RssSites": [1, 5, 6, 7, 8, 7, 3]}
+        _FakeIndexerModule.get_site_domain = staticmethod(_FakeIndexerModule._ORIG)
+
+        idx_pkg = types.ModuleType("app.modules")
+        idx_mod = types.ModuleType("app.modules.indexer")
+        idx_mod.IndexerModule = _FakeIndexerModule
+        idx_mod.SPIDER_PARSER_CLASSES = {}
+        idx_mod._SPECIALIZED_SEARCH_ARGUMENTS = {}
+        idx_pkg.indexer = idx_mod
+
+        app_pkg = types.ModuleType("app")
+        db_pkg = types.ModuleType("app.db")
+        db_oper_pkg = types.ModuleType("app.db.oper")
+        db_site_mod = types.ModuleType("app.db.oper.site")
+        db_site_mod.SiteOper = _FakeSiteOper
+        app_pkg.db = db_pkg
+        db_pkg.oper = db_oper_pkg
+        db_oper_pkg.site = db_site_mod
+
+        app_app_pkg = types.ModuleType("app.application")
+        site_pkg = types.ModuleType("app.application.site")
+        sites_mod = types.ModuleType("app.application.site.sites")
+        sites_mod.SitesHelper = _FakeSitesHelper
+        proto_mod = types.ModuleType("app.application.site.protocol")
+        proto_mod.site_domain = lambda u: _FakeIndexerModule.get_site_domain(u)
+        obs_mod = types.ModuleType("app.application.site.observation")
+        self.observed = []
+        obs_mod.report_site_search_page = lambda **kw: self.observed.append(kw)
+        cfg_mod = types.ModuleType("app.application.configuration")
+        cfg_mod.get_configured_system_config = lambda: _FakeConfigService()
+        app_app_pkg.site = site_pkg
+        site_pkg.sites = sites_mod
+        site_pkg.protocol = proto_mod
+        site_pkg.observation = obs_mod
+        app_app_pkg.configuration = cfg_mod
+
+        self._mods = {
+            "app": app_pkg,
+            "app.db": db_pkg,
+            "app.db.oper": db_oper_pkg,
+            "app.db.oper.site": db_site_mod,
+            "app.application": app_app_pkg,
+            "app.application.site": site_pkg,
+            "app.application.site.sites": sites_mod,
+            "app.application.site.protocol": proto_mod,
+            "app.application.site.observation": obs_mod,
+            "app.application.configuration": cfg_mod,
+            "app.modules": idx_pkg,
+            "app.modules.indexer": idx_mod,
+        }
+        self._patcher = patch.dict(sys.modules, self._mods)
+        self._patcher.start()
+        self.idx_mod = idx_mod
+
+    def tearDown(self):
+        self._patcher.stop()
+        m._ACTIVE_PLUGIN = None
+        m._EXTRA_DOMAIN_HOSTS.clear()
+        m._restore_domain_hook()
+
+    def _enable(self):
+        p = m.PthdtvSource()
+        p.init_plugin({
+            "enabled": True,
+            "site_mode": True,
+            "cookie_tv": "tv_auth=111; tv_sid=a",
+            "cookie_movie": "mv_auth=222; mv_sid=b",
+        })
+        return p
+
+    def test_domain_hook_only_affects_baidubaidu_subdomains(self):
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://10002.baidubaidu.win/"), "baidubaidu.win")
+        p = self._enable()
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://10002.baidubaidu.win/"), "10002.baidubaidu.win")
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("10000.baidubaidu.win"), "10000.baidubaidu.win")
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://foo.baidubaidu.win/x"), "foo.baidubaidu.win")
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://m-team.cc/"), "m-team.cc")
+        # 幂等重入不套娃
+        m._install_domain_hook(self.idx_mod.IndexerModule)
+        p.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "tv_auth=111", "cookie_movie": "mv_auth=222"})
+        self.assertEqual(len(_FakeSiteOper.rows), 2)
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://m-team.cc/"), "m-team.cc")
+
+    def test_get_module_switches_with_site_mode(self):
+        p = self._enable()
+        self.assertEqual(p.get_module(), {})
+        self.assertIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertEqual(self.idx_mod._SPECIALIZED_SEARCH_ARGUMENTS["PthdtvSpider"], ("keyword", "mtype", "page"))
+
+        p.init_plugin({"enabled": True, "site_mode": False, "cookie_tv": "a=b", "cookie_movie": "c=d"})
+        self.assertIn("search_torrents", p.get_module())
+        self.assertNotIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://10002.baidubaidu.win/"), "baidubaidu.win")
+
+    def test_db_sync_default_active_and_preserves_user_toggle(self):
+        p = self._enable()
+        tv_row = next(r for r in _FakeSiteOper.rows if r.domain == "10002.baidubaidu.win")
+        mv_row = next(r for r in _FakeSiteOper.rows if r.domain == "10000.baidubaidu.win")
+        self.assertTrue(tv_row.is_active)
+        self.assertTrue(mv_row.is_active)
+        self.assertEqual(tv_row.name, "高清剧集网")
+        self.assertEqual(mv_row.name, "高清电影网")
+
+        # 已有默认列表原样保留，只追加新 ID
+        self.assertEqual(_FakeConfigService.values["IndexerSites"], [1, 5, 6, 7, 8, 7, 3, 91001, 91002, tv_row.id, mv_row.id])
+        self.assertEqual(_FakeConfigService.values["RssSites"], [1, 5, 6, 7, 8, 7, 3, tv_row.id, mv_row.id])
+
+        # 用户在「站点管理」手动取消勾选：再次保存插件配置不应覆盖用户的 is_active，但 cookie 同步更新
+        _FakeSiteOper().update(tv_row.id, {"is_active": False, "pri": 99})
+        p.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "NEW_CK=1", "cookie_movie": "mv_auth=222"})
+        updated = _FakeSiteOper().get_by_domain("10002.baidubaidu.win")
+        self.assertFalse(updated.is_active)
+        self.assertEqual(updated.pri, 99)
+        self.assertEqual(updated.cookie, "NEW_CK=1")
+        self.assertEqual(p.get_module(), {})
+
+        # 停用插件：仍处于 active 的 mv 被插件置为 False；用户早已手动取消的 tv 保持 False。
+        # 再次启用时只恢复“由插件停用”的 mv，不打扰用户手动取消的 tv。
+        p.init_plugin({"enabled": False, "site_mode": True, "cookie_tv": "NEW_CK=1"})
+        self.assertFalse(_FakeSiteOper().get_by_domain("10002.baidubaidu.win").is_active)
+        self.assertFalse(_FakeSiteOper().get_by_domain("10000.baidubaidu.win").is_active)
+
+        p.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "NEW_CK=1", "cookie_movie": "mv_auth=222"})
+        self.assertFalse(_FakeSiteOper().get_by_domain("10002.baidubaidu.win").is_active)
+        self.assertTrue(_FakeSiteOper().get_by_domain("10000.baidubaidu.win").is_active)
+
+        # 用户在站点管理手动取消的，在停用再启用插件后保持取消状态
+        _FakeSiteOper().update(tv_row.id, {"is_active": False})
+        p.init_plugin({"enabled": False, "site_mode": True})
+        p.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "NEW_CK=1", "cookie_movie": "mv_auth=222"})
+        self.assertFalse(_FakeSiteOper().get_by_domain("10002.baidubaidu.win").is_active)
+        self.assertTrue(_FakeSiteOper().get_by_domain("10000.baidubaidu.win").is_active)
+
+    def test_spider_search_pagination_filter_and_clean_fields(self):
+        p = self._enable()
+        calls = []
+
+        def fake_http(site_key, url, referer=None):
+            calls.append((site_key, url))
+            self.assertNotIn("action=logout", url)
+            if site_key == "tv":
+                body = (
+                    f'<ul>{LI_TV_MULTI}</ul>'
+                    '<div class="pg"><strong>1</strong><a href="search.php?mod=forum&amp;searchid=16039&amp;page=2">2</a>'
+                    '<a href="search.php?mod=forum&amp;searchid=16039&amp;page=3" class="last">... 3</a></div>'
+                ).encode("utf-8")
+                return 200, "https://10002.baidubaidu.win/search.php?mod=forum&searchid=16039&searchsubmit=yes", body
+            if "page=2" in url:
+                body = f"<ul>{LI_MOVIE_NORMAL}{LI_MOVIE_PUA}{LI_NOTICE}</ul>".encode("gb18030")
+                return 200, "https://10000.baidubaidu.win/search.php?mod=forum&searchid=3549&page=2", body
+            body = f"<ul>{LI_MOVIE_NORMAL}{LI_MOVIE_PUA}{LI_NOTICE}</ul>".encode("gb18030")
+            return 200, "https://10000.baidubaidu.win/search.php?mod=forum&searchid=3549&searchsubmit=yes", body
+
+        with patch.object(p, "_http_get", side_effect=fake_http), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOK")):
+            merged = {it["domain"]: it for it in _FakeSitesHelper().get_indexers()}
+            # 按勾选站合并后的 site 字典（DB id 对应 10002）传给 IndexerModule 时的形态
+            tv_site = next(v for v in merged.values() if v["pthdtv_site_key"] == "tv")
+            sp_tv = m.PthdtvSpider(tv_site)
+            err1, res1 = sp_tv.search(keyword="末日", mtype=None, page=0)
+            self.assertFalse(err1)
+            self.assertEqual(len(res1), 1)
+            self.assertEqual(self.observed[-1], {"raw_count": 1, "has_more": True})
+            # Spider 结果绝不携带 site/site_name/cookie 等字段（由 IndexerModule.__parse_result 注入）
+            for k in ("site", "site_name", "site_cookie", "site_ua", "site_proxy", "site_order", "site_downloader", "media_source", "media_id", "tid", "vip"):
+                self.assertNotIn(k, res1[0])
+            self.assertTrue(res1[0]["enclosure"].startswith("http://127.0.0.1:3001/api/v1/plugin/PthdtvSource/torrent/tv/247524?"))
+
+            # 音乐类型直接跳过
+            calls.clear()
+            err_m, res_m = sp_tv.search(keyword="歌", mtype="音乐", page=0)
+            self.assertEqual((err_m, res_m), (False, []))
+            self.assertEqual(calls, [])
+
+            # 空关键词（站点浏览）不发请求
+            err_b, res_b = sp_tv.search(keyword=None, page=0)
+            self.assertEqual((err_b, res_b), (False, []))
+            self.assertEqual(calls, [])
+
+            # 电影站翻页：MP page=1 -> Discuz page=2，复用第 1 页 searchid=3549
+            mv_site = next(v for v in merged.values() if v["pthdtv_site_key"] == "movie")
+            sp_mv = m.PthdtvSpider(mv_site)
+            err2, res2 = sp_mv.search(keyword="生化危机", page=1)
+            self.assertFalse(err2)
+            self.assertEqual(len(res2), 1)
+            self.assertIn("Resident.Evil.2026", res2[0]["title"])
+            self.assertTrue(any("searchid=3549" in u and "page=2" in u and "srchtxt=" not in u for _, u in calls), calls)
+
+            # 异步入口走线程池且结果一致
+            res_async = asyncio.run(sp_mv.async_search(keyword="生化危机", page=1))
+            self.assertEqual(res_async[1][0]["title"], res2[0]["title"])
+
+    def test_parse_has_more_and_page_meta(self):
+        h = '<div class="pg"><strong>1</strong><a href="?page=2">2</a><a href="?page=20" class="last">末页</a></div>'
+        self.assertTrue(m.parse_has_more(h, 1))
+        self.assertFalse(m.parse_has_more(h, 20))
+        self.assertIsNone(m.parse_has_more("<html></html>", 1))
+        raw, hm = m.parse_page_meta(h + LI_TV_MULTI, 1, 50)
+        self.assertEqual(raw, 1)
+        self.assertTrue(hm)
+        # 无分页栏且满页时保守认为可能有下一页
+        many = "".join(LI_TV_MULTI.replace('id="247524"', f'id="{i}"') for i in range(30))
+        raw2, hm2 = m.parse_page_meta(many, 1, 30)
+        self.assertEqual(raw2, 30)
+        self.assertTrue(hm2)
+
+    def test_deactivated_state_survives_restart_and_stop_service_keeps_db(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p1 = self._enable()
+            # 用户在站点管理里手动勾掉 tv 站
+            tv_id = _FakeSiteOper().get_by_domain("10002.baidubaidu.win").id
+            _FakeSiteOper().update(tv_id, {"is_active": False})
+
+            # 插件被配置停用 -> 只有仍处于 active 的 movie 站被插件记入停用集
+            p1.init_plugin({"enabled": False, "site_mode": True, "cookie_tv": "a=b", "cookie_movie": "c=d"})
+            self.assertFalse(_FakeSiteOper().get_by_domain("10000.baidubaidu.win").is_active)
+
+            # 模拟 MP 进程重启（新实例内存为空，但 KV 与 DB 保留）
+            p2 = m.PthdtvSource()
+            p2.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "a=b", "cookie_movie": "c=d"})
+            self.assertFalse(_FakeSiteOper().get_by_domain("10002.baidubaidu.win").is_active, "用户手动取消的站重启后不应被恢复")
+            self.assertTrue(_FakeSiteOper().get_by_domain("10000.baidubaidu.win").is_active, "插件停用的站重启后应自动恢复")
+
+            # stop_service 只清缓存，绝不改数据库 is_active
+            rows_before = [(r.domain, r.is_active) for r in _FakeSiteOper.rows]
+            p2.stop_service()
+            self.assertEqual([(r.domain, r.is_active) for r in _FakeSiteOper.rows], rows_before)
+
+    def test_spider_test_connection(self):
+        p = self._enable()
+        merged = _FakeSitesHelper().get_indexers()
+        tv_site = next(v for v in merged if v["pthdtv_site_key"] == "tv")
+        seen = []
+
+        def ok_http(site_key, url, referer=None):
+            seen.append(url)
+            return 200, url, '<html><body><a href="member.php?mod=logging&amp;action=logout">退出</a></body></html>'.encode("utf-8")
+
+        with patch.object(p, "_http_get", side_effect=ok_http):
+            ok, msg = m.PthdtvSpider(tv_site).test_connection()
+            self.assertTrue(ok, msg)
+            self.assertTrue(seen[0].endswith("forum.php"))
+
+        def bad_http(site_key, url, referer=None):
+            return 200, "https://10002.baidubaidu.win/member.php?mod=logging&action=login", "<html>登录</html>".encode("utf-8")
+
+        with patch.object(p, "_http_get", side_effect=bad_http):
+            ok2, msg2 = m.PthdtvSpider(tv_site).test_connection()
+            self.assertFalse(ok2)
+            self.assertIn("Cookie", msg2)
 
 
 if __name__ == "__main__":

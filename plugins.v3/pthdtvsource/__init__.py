@@ -1,12 +1,19 @@
 """
 MoviePilot v3 插件：高清剧集网（PTHDTV）与高清电影网资源源。
 
-接入方式：通过 `get_module()` 暴露 `search_torrents` / `async_search_torrents`，
-与 PT 站结果合并参与 MP 手动搜索与订阅搜索；MP 决定下载某条资源时，再回调插件
-`get_api()` 暴露的接口，实时进帖子页取新鲜签名附件（.torrent）或磁力链接。
+支持两种接入方式（插件配置 `site_mode` 切换）：
+1. 站点管理模式（默认）：在 MP「站点管理」中生成「高清剧集网」「高清电影网」两个可勾选站点，
+   搜索与订阅通过宿主专站爬虫接口（`SPIDER_PARSER_CLASSES["PthdtvSpider"]`）走插件解析逻辑，
+   关闭插件自身的 `search_torrents` 模块入口以避免重复结果。
+2. 插件源模式（`site_mode=False`）：通过 `get_module()` 暴露 `search_torrents` / `async_search_torrents`
+   参与全局搜索与订阅（不支持按站点勾选隔离）。
+
+两种模式下，MP 决定下载某条资源时都回调插件 `get_api()` 暴露的接口，实时进帖子页取新鲜签名
+附件（.torrent）或磁力链接。
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import re
@@ -18,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urljoin, urlparse, parse_qsl
+from urllib.parse import quote, urljoin, urlparse, urlsplit, parse_qsl
 
 # ---------- 宿主运行时导入（带离线测试回退，不引入额外第三方依赖） ----------
 
@@ -96,23 +103,28 @@ except Exception:
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
+SPIDER_PARSER_NAME = "PthdtvSpider"
 
-SITES: Dict[str, Dict[str, str]] = {
+SITES: Dict[str, Dict[str, Any]] = {
     "tv": {
         "label": "高清剧集网",
         "default_base": "https://10002.baidubaidu.win",
         "encoding": "utf-8",
         "category": "电视剧",
-        "site_order": "10",
+        "site_order": 10,
+        "page_size": 50,
+        "category_rule": {"tv": [{"id": 2, "cat": "电视剧"}]},
     },
     "movie": {
         "label": "高清电影网",
         "default_base": "https://10000.baidubaidu.win",
         "encoding": "gb18030",
         "category": "电影",
-        "site_order": "11",
+        "site_order": 11,
+        "page_size": 30,
+        "category_rule": {"movie": [{"id": 1, "cat": "电影"}]},
     },
 }
 
@@ -325,14 +337,260 @@ def encode_query(keyword: str, encoding: str) -> str:
 
 def discuz_page(page: Any) -> int:
     """
-    把 MP 的页码参数映射为 Discuz 的 1 起始页码。
-    MP 首次请求传 page=0（部分场景从 page=1 开始），两者都对应第 1 页；page=2 对应第 2 页。
+    把 MP 的 0 起始页码参数映射为 Discuz 的 1 起始页码（page=0 -> 1，page=1 -> 2）。
     """
     try:
         p = int(page or 0)
     except (TypeError, ValueError):
         p = 0
-    return 1 if p <= 1 else p
+    return max(0, p) + 1
+
+
+def site_hostname(url: str) -> str:
+    """从站点地址中提取小写 hostname（兼容不带协议头的输入）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "http://" + raw
+    return (urlparse(raw).hostname or "").lower().rstrip(".")
+
+
+def parse_has_more(html_text: str, current_page: int) -> Optional[bool]:
+    """
+    根据 Discuz 搜索结果分页栏判断是否存在下一页。
+    无分页栏返回 None（由调用方结合本页原始条数判断）。
+    """
+    m = re.search(r'class=["\'][^"\']*\bpg\b[^"\']*["\']', html_text or "")
+    if not m:
+        return None
+    chunk = html.unescape(html_text[m.start():m.start() + 6000])
+    pages = [int(p) for p in re.findall(r"[?&]page=(\d+)", chunk)]
+    if not pages:
+        return False
+    return max(pages) > int(current_page)
+
+
+def parse_page_meta(html_text: str, page_num: int, page_size: int) -> Tuple[int, bool]:
+    """返回 (过滤前原始条数, 是否还有下一页)，供宿主分页控制器判断停页。"""
+    raw_count = len(re.findall(r'<li\b[^>]*\bclass=["\'][^"\']*\bpbw\b[^"\']*["\']', html_text or ""))
+    hm = parse_has_more(html_text, page_num)
+    if hm is None:
+        hm = raw_count >= int(page_size) and raw_count > 0
+    return raw_count, bool(hm)
+
+
+def build_indexer_config(site_key: str, base_url: str) -> Dict[str, Any]:
+    """构造交给 `SitesHelper().add_indexer` 的站点资源声明（规则由 PthdtvSpider 接管）。"""
+    meta = SITES[site_key]
+    url = base_url.rstrip("/") + "/"
+    return {
+        "name": meta["label"],
+        "domain": url,
+        "encoding": meta["encoding"],
+        "public": False,
+        "parser": SPIDER_PARSER_NAME,
+        "pthdtv_site_key": site_key,
+        "result_num": int(meta["page_size"]),
+        "timeout": 30,
+        "category": meta["category_rule"],
+        "search": {
+            "paths": [
+                {
+                    "path": "search.php?mod=forum&srchtxt={keyword}&searchsubmit=yes",
+                    "method": "get",
+                    "type": "all",
+                }
+            ]
+        },
+    }
+
+
+def _extract_hostname(url_or_domain: Any) -> str:
+    """从 URL、域名或 Cookie Domain 中提取小写 hostname（兼容裸域名）。"""
+    raw = str(url_or_domain or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")):
+        netloc = urlparse(raw).netloc
+    else:
+        netloc = raw.split("/", 1)[0]
+    netloc = netloc.lstrip(".")
+    return (urlsplit("//" + netloc).hostname or "").lower()
+
+
+# ---- 站点管理模式运行时钩子（模块级单份，幂等装卸） ----
+
+_ACTIVE_PLUGIN: Optional["PthdtvSource"] = None
+_ORIG_GET_SITE_DOMAIN: Optional[Any] = None
+_PATCHED_DOMAIN_OWNER: Optional[Any] = None
+_EXTRA_DOMAIN_HOSTS: set = set()
+
+
+def _wrapped_get_site_domain(url: Any) -> str:
+    """把 baidubaidu.win 的三级子域精确解析为独立站点域名，其余域名沿用宿主原逻辑。"""
+    hn = _extract_hostname(url)
+    if hn and (hn in _EXTRA_DOMAIN_HOSTS or (hn.endswith(".baidubaidu.win") and hn.count(".") == 2)):
+        return hn
+    orig = _ORIG_GET_SITE_DOMAIN
+    return str(orig(url)) if orig is not None else hn
+
+
+def _install_domain_hook(indexer_cls: Any) -> None:
+    global _ORIG_GET_SITE_DOMAIN, _PATCHED_DOMAIN_OWNER
+    current = getattr(indexer_cls, "get_site_domain", None)
+    if current is _wrapped_get_site_domain:
+        return
+    if _ORIG_GET_SITE_DOMAIN is None:
+        _ORIG_GET_SITE_DOMAIN = current
+    indexer_cls.get_site_domain = staticmethod(_wrapped_get_site_domain)
+    _PATCHED_DOMAIN_OWNER = indexer_cls
+
+
+def _restore_domain_hook() -> None:
+    global _ORIG_GET_SITE_DOMAIN, _PATCHED_DOMAIN_OWNER
+    if _PATCHED_DOMAIN_OWNER is not None and getattr(_PATCHED_DOMAIN_OWNER, "get_site_domain", None) is _wrapped_get_site_domain:
+        _PATCHED_DOMAIN_OWNER.get_site_domain = staticmethod(_ORIG_GET_SITE_DOMAIN)
+    _PATCHED_DOMAIN_OWNER = None
+    _ORIG_GET_SITE_DOMAIN = None
+
+
+def _resolve_site_domain_key(base_url: str) -> str:
+    try:
+        from app.application.site.protocol import site_domain  # type: ignore
+
+        return str(site_domain(base_url.rstrip("/") + "/") or _extract_hostname(base_url))
+    except Exception:
+        return _extract_hostname(base_url)
+
+
+def _report_page_meta(raw_count: int, has_more: bool) -> None:
+    try:
+        from app.application.site.observation import report_site_search_page  # type: ignore
+
+        report_site_search_page(raw_count=int(raw_count), has_more=bool(has_more))
+    except Exception:
+        pass
+
+
+class PthdtvSpider:
+    """
+    挂载到 MP `IndexerModule` 的专站解析器（`parser="PthdtvSpider"`）。
+
+    宿主每次搜索实例化本类并传入合并后的站点配置（含 DB id/name/cookie/pri 与 add_indexer 的
+    parser/pthdtv_site_key），实际请求委托给当前运行中的插件实例，复用其 Cookie、Session、
+    每站 >=1s 限速锁、searchid 缓存与附件回调接口。
+    """
+
+    test_connection_verifies_cookie = True
+    # 限速由插件 _http_get 的每站串行锁保证，避免宿主默认 SiteSpider 再重复等待额度
+    manages_request_throttle = True
+
+    def __init__(self, indexer: dict) -> None:
+        self._indexer = dict(indexer or {})
+        self.error_detail: Optional[str] = None
+
+    @classmethod
+    def get_search_page_size(cls, keyword: Optional[str] = None) -> Optional[int]:
+        """声明支持分页（非 None 才会进入 SearchScan 的逐页抓取）。"""
+        del keyword
+        return 30
+
+    def _site_key(self) -> Optional[str]:
+        sk = self._indexer.get("pthdtv_site_key")
+        if sk in SITES:
+            return sk
+        plugin = _ACTIVE_PLUGIN
+        hn = _extract_hostname(self._indexer.get("domain") or self._indexer.get("url"))
+        for k in ("tv", "movie"):
+            base = plugin._site_cfg(k)[0] if plugin is not None else SITES[k]["default_base"]
+            if hn and hn in {_extract_hostname(base), _extract_hostname(SITES[k]["default_base"])}:
+                return k
+        return None
+
+    def _resolve_plugin(self) -> Optional["PthdtvSource"]:
+        plugin = _ACTIVE_PLUGIN
+        if plugin is not None and plugin.get_state():
+            return plugin
+        return None
+
+    def search(
+        self,
+        keyword: Optional[str] = None,
+        mtype: Any = None,
+        page: Any = 0,
+        **_: Any,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """同步搜索入口：返回 (error_flag, 干净 TorrentInfo 字段字典列表)。"""
+        self.error_detail = None
+        kw = (keyword or "").strip()
+        page_num = discuz_page(page)
+        mtype_val = str(getattr(mtype, "value", mtype) or "").strip().lower()
+        if mtype_val in {"音乐", "music"}:
+            _report_page_meta(0, False)
+            return False, []
+
+        site_key = self._site_key()
+        if not site_key:
+            self.error_detail = "无法识别站点属于剧集网还是电影网"
+            _report_page_meta(0, False)
+            return True, []
+        if not kw:
+            # 站点浏览/后台 RSS 刷新传空关键词：不抓论坛列表页，避免意外流量
+            _report_page_meta(0, False)
+            return False, []
+
+        plugin = self._resolve_plugin()
+        if plugin is None or not getattr(plugin, "_site_mode", False):
+            self.error_detail = "高清影视论坛源插件未在站点管理模式下启用"
+            _report_page_meta(0, False)
+            return True, []
+
+        try:
+            items = plugin._search_one_site(site_key, kw, page_num)
+            raw_count, has_more = plugin._get_page_meta(site_key, kw, page_num, len(items))
+            filtered = [it for it in items if not (plugin._exclude_vip and it.get("vip"))]
+            _report_page_meta(raw_count, has_more)
+            return False, [plugin._to_spider_result(it) for it in filtered]
+        except Exception as err:
+            self.error_detail = str(err)
+            logger.warning("%s 站点搜索异常：%s", SITES[site_key]["label"], err)
+            _report_page_meta(0, False)
+            return True, []
+
+    async def async_search(
+        self,
+        keyword: Optional[str] = None,
+        mtype: Any = None,
+        page: Any = 0,
+        **kwargs: Any,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """异步搜索入口：放入线程池执行，避免同步 requests + 限速 sleep 阻塞事件循环。"""
+        return await asyncio.to_thread(self.search, keyword=keyword, mtype=mtype, page=page, **kwargs)
+
+    def test_connection(self) -> Tuple[bool, str]:
+        """站点管理「测试」按钮回调：请求 forum.php 校验 HTTP 可达与登录态（不请求退出链接）。"""
+        site_key = self._site_key() or "tv"
+        label = SITES[site_key]["label"]
+        plugin = self._resolve_plugin()
+        if plugin is None:
+            return False, "请先在插件配置中启用「高清影视论坛源」插件"
+        base_url, plugin_cookie, encoding = plugin._site_cfg(site_key)
+        cookie = str(self._indexer.get("cookie") or plugin_cookie or "").strip()
+        if not cookie:
+            return False, f"{label} 未配置 Cookie（可在插件配置中填写后保存自动同步）"
+        try:
+            status, final_url, raw = plugin._http_get(site_key, base_url.rstrip("/") + "/forum.php")
+            text = plugin._decode_bytes(raw, encoding)
+            if plugin._is_login_redirect(final_url, text):
+                return False, f"{label} Cookie 已失效（跳转登录页）"
+            if status != 200:
+                return False, f"{label} 访问失败 HTTP {status}"
+            if "action=logout" in text:
+                return True, f"{label} 连接正常，Cookie 登录态有效"
+            return False, f"{label} 页面未检测到登录态，请检查 Cookie 是否完整（需包含 _auth 等登录字段）"
+        except Exception as err:
+            return False, f"{label} 连接异常：{err}"
 
 
 def search_first_url(base_url: str, keyword: str, encoding: str) -> str:
@@ -694,6 +952,7 @@ class PthdtvSource(_PluginBase):
     auth_level = 1
 
     _enabled = False
+    _site_mode = True
     _cookie_tv = ""
     _cookie_movie = ""
     _tv_base = SITES["tv"]["default_base"]
@@ -712,19 +971,31 @@ class PthdtvSource(_PluginBase):
         self._cache_lock = threading.Lock()
         # key=(site_key, kw_casefold, page) -> (expire_ts, items, searchid)
         self._search_cache: Dict[Tuple[str, str, int], Tuple[float, List[Dict[str, Any]], Optional[str]]] = {}
+        # key=(site_key, kw_casefold, page_num) -> (raw_count, has_more)，与搜索缓存同生命周期
+        self._page_meta: Dict[Tuple[str, str, int], Tuple[int, bool]] = {}
         # 每个站点独立锁与最小请求间隔（≥1s），避免并发打论坛搜索接口
         self._rate_locks: Dict[str, threading.Lock] = {k: threading.Lock() for k in SITES}
         self._last_req_ts: Dict[str, float] = {k: 0.0 for k in SITES}
         # 每站独立持久 requests.Session（服务端增量 Set-Cookie 会自动更新 sid 等会话键）
         self._sessions: Dict[str, Any] = {}
+        self._site_ids: Dict[str, Optional[int]] = {"tv": None, "movie": None}
+        # 由插件自身停用而取消勾选的 domain_key（区别于用户在站点管理里手动取消的）
+        self._deactivated_by_us: set = set()
+        try:
+            saved = self.get_data("_pthdtv_deactivated")
+            if isinstance(saved, list):
+                self._deactivated_by_us = {str(x) for x in saved}
+        except Exception:
+            pass
         self._last_status: Dict[str, str] = {"tv": "未运行", "movie": "未运行"}
 
     # ---- 生命周期与配置 ----
 
     def init_plugin(self, config: dict = None) -> None:
-        """加载插件配置并重置缓存与连接状态。"""
+        """加载插件配置并重置缓存与连接状态，按需挂载/卸载站点管理模式钩子。"""
         cfg = dict(config or {})
         self._enabled = bool(cfg.get("enabled"))
+        self._site_mode = bool(cfg.get("site_mode", True))
         self._cookie_tv = str(cfg.get("cookie_tv") or "").strip()
         self._cookie_movie = str(cfg.get("cookie_movie") or "").strip()
         self._tv_base = (str(cfg.get("tv_base") or "").strip() or SITES["tv"]["default_base"]).rstrip("/")
@@ -742,27 +1013,211 @@ class PthdtvSource(_PluginBase):
             self._extra_trackers = [str(x).strip() for x in raw_tr if str(x).strip()]
         else:
             self._extra_trackers = list(DEFAULT_TRACKERS)
-        self.stop_service()
+        self._reset_caches_and_sessions()
         self._last_status = {
             "tv": "已启用，待搜索验证" if (self._enabled and self._cookie_tv) else ("已启用（未填 Cookie）" if self._enabled else "未启用"),
             "movie": "已启用，待搜索验证" if (self._enabled and self._cookie_movie) else ("已启用（未填 Cookie）" if self._enabled else "未启用"),
         }
+        self._refresh_hooks_and_sites()
+
+    def _refresh_hooks_and_sites(self) -> None:
+        """根据 enabled/site_mode 同步宿主钩子与 MP 站点表；异常只记日志不影响插件主流程。"""
+        global _ACTIVE_PLUGIN, _EXTRA_DOMAIN_HOSTS
+        try:
+            if self._enabled and self._site_mode:
+                _ACTIVE_PLUGIN = self
+                _EXTRA_DOMAIN_HOSTS = {
+                    h for h in (_extract_hostname(self._tv_base), _extract_hostname(self._movie_base)) if h
+                }
+                self._setup_site_mode()
+            else:
+                if _ACTIVE_PLUGIN is self:
+                    _ACTIVE_PLUGIN = None
+                self._teardown_site_mode()
+        except Exception as err:
+            logger.error("同步站点管理配置失败（不影响插件接口取种）：%s", err)
 
     def get_state(self) -> bool:
         """获取插件启用状态。"""
         return bool(self._enabled)
 
     def stop_service(self) -> None:
-        """清理搜索缓存并关闭持久会话。"""
+        """宿主停用/卸载/关闭前调用：只清理会话与搜索缓存，绝不在关闭流程里改 DB（避免重启后丢失用户勾选）。"""
+        global _ACTIVE_PLUGIN
+        self._reset_caches_and_sessions()
+        if _ACTIVE_PLUGIN is self:
+            _ACTIVE_PLUGIN = None
+
+    def _save_deactivated_set(self) -> None:
+        """把由插件停用的 domain_key 集合持久化到插件 KV，使 MP 重启后仍能精确恢复。"""
+        try:
+            self.save_data("_pthdtv_deactivated", sorted(self._deactivated_by_us))
+        except Exception:
+            pass
+
+    def _reset_caches_and_sessions(self) -> None:
+        """清空搜索/分页元数据缓存并关闭持久 requests 会话。"""
         if hasattr(self, "_cache_lock"):
             with self._cache_lock:
                 self._search_cache.clear()
+                self._page_meta.clear()
         for sess in list(getattr(self, "_sessions", {}).values()):
             try:
                 sess.close()
             except Exception:
                 pass
         self._sessions = {}
+
+    # ---- 站点管理模式（宿主站点表 + 自定义 Spider） ----
+
+    def _site_mode_parts(self):
+        """延迟导入宿主站点模式依赖，离线单测或宿主差异场景下可明确失败并被上层捕获。"""
+        from app.db.oper.site import SiteOper  # type: ignore
+        from app.application.site.sites import SitesHelper  # type: ignore
+        from app.modules import indexer as indexer_module  # type: ignore
+
+        return indexer_module, SitesHelper, SiteOper
+
+    def _target_base_urls(self) -> Dict[str, str]:
+        return {"tv": self._tv_base, "movie": self._movie_base}
+
+    def _known_domain_keys(self) -> List[Tuple[str, str, str]]:
+        """返回 [(site_key, domain_key, base_url)]（domain_key 按当前包装后的 site_domain 计算）。"""
+        bases = self._target_base_urls()
+        out = []
+        for sk in ("tv", "movie"):
+            base_url = bases[sk].rstrip("/")
+            dk = _resolve_site_domain_key(base_url)
+            if dk:
+                out.append((sk, dk, base_url))
+        return out
+
+    def _setup_site_mode(self) -> None:
+        """挂载三级域名解析与 Spider，并把两个站同步到 MP 站点管理（幂等）。"""
+        indexer_module, SitesHelper, SiteOper = self._site_mode_parts()
+        _install_domain_hook(indexer_module.IndexerModule)
+        indexer_module.SPIDER_PARSER_CLASSES[SPIDER_PARSER_NAME] = PthdtvSpider
+        indexer_module._SPECIALIZED_SEARCH_ARGUMENTS[SPIDER_PARSER_NAME] = ("keyword", "mtype", "page")
+
+        helper = SitesHelper()
+        op = SiteOper()
+        site_ids, created_ids = self._sync_site_rows(helper, op, create_active=True)
+        self._site_ids = site_ids
+        # 只在首次建站点行时把 ID 加入默认搜索/订阅列表；用户后续在 MP 设置里取消勾选不会被反复加回
+        self._append_site_ids_to_default_config(created_ids)
+
+    def _sync_site_rows(self, helper: Any, op: Any, create_active: bool = True) -> Tuple[Dict[str, Optional[int]], List[int]]:
+        """
+        同步两个站点的 add_indexer 声明与 DB 站点行。
+        返回 (各站 DB id, 本次新建行的 id 列表)。
+        已存在的行只同步 cookie/url/domain，绝不覆盖用户在站点管理里的 is_active、pri、ua；
+        例外是上次由插件自身停用（而非用户手动取消）的行，在重新启用时自动恢复勾选。
+        """
+        site_ids: Dict[str, Optional[int]] = {"tv": None, "movie": None}
+        created_ids: List[int] = []
+        for sk, dk, base_url in self._known_domain_keys():
+            url = base_url + "/"
+            cookie = self._site_cfg(sk)[1]
+            helper.add_indexer(domain=dk, indexer=build_indexer_config(sk, base_url))
+            row = op.get_by_domain(dk)
+            if row is None:
+                ok, msg = op.add(
+                    name=SITES[sk]["label"],
+                    domain=dk,
+                    url=url,
+                    pri=int(SITES[sk]["site_order"]),
+                    is_active=bool(create_active),
+                    public=0,
+                    cookie=cookie,
+                    ua=UA,
+                    proxy=0,
+                    render=0,
+                    timeout=30,
+                    limit_interval=0,
+                    limit_count=0,
+                    limit_seconds=0,
+                )
+                row = op.get_by_domain(dk)
+                if not ok:
+                    logger.warning("新增站点 %s 失败：%s", SITES[sk]["label"], msg)
+                elif row is not None and getattr(row, "id", None):
+                    created_ids.append(int(row.id))
+            else:
+                patch: Dict[str, Any] = {}
+                for col, val in (("cookie", cookie), ("url", url), ("domain", dk)):
+                    if val and getattr(row, col, None) != val:
+                        patch[col] = val
+                if dk in self._deactivated_by_us:
+                    self._deactivated_by_us.discard(dk)
+                    if not getattr(row, "is_active", False):
+                        patch["is_active"] = True
+                if patch:
+                    row = op.update(row.id, patch) or row
+            site_ids[sk] = int(row.id) if row is not None and getattr(row, "id", None) else None
+        self._save_deactivated_set()
+        return site_ids, created_ids
+
+    def _append_site_ids_to_default_config(self, new_ids: List[Optional[int]]) -> None:
+        """把两站 DB id 追加进默认搜索/订阅站点列表（保留已有项原样，含历史重复项）。"""
+        valid = [i for i in new_ids if isinstance(i, int)]
+        if not valid:
+            return
+        try:
+            from app.application.configuration import get_configured_system_config  # type: ignore
+
+            getter = setter = get_configured_system_config()
+        except Exception:
+            try:
+                from app.db.oper.systemconfig import SystemConfigOper  # type: ignore
+
+                getter = setter = SystemConfigOper()
+            except Exception:
+                return
+        for key in ("IndexerSites", "RssSites"):
+            try:
+                cur = getter.get(key)
+                cur_list = list(cur) if isinstance(cur, (list, tuple)) else []
+                merged = cur_list + [i for i in valid if i not in cur_list]
+                if merged != cur_list:
+                    setter.set(key, merged)
+            except Exception as err:
+                logger.warning("更新系统默认站点配置 %s 失败：%s", key, err)
+
+    def _teardown_site_mode(self) -> None:
+        """
+        停用插件或关闭站点模式时的清理：
+        1) 把本插件对应的两条 DB 站点置为 is_active=False 并记入 _deactivated_by_us；
+        2) 摘除 SPIDER_PARSER_CLASSES 注册并恢复原生 get_site_domain。
+        """
+        indexer_module = None
+        try:
+            indexer_module, SitesHelper, SiteOper = self._site_mode_parts()
+        except Exception:
+            indexer_module = None
+
+        if indexer_module is not None:
+            try:
+                op = SiteOper()
+                # 停用前先按钩子域名解析，确保即使域名钩子已恢复也能定位到已知两站行
+                for sk in ("tv", "movie"):
+                    candidates = {self._target_base_urls()[sk], SITES[sk]["default_base"]}
+                    cand_hosts = {_extract_hostname(b) for b in candidates}
+                    rows = list(op.list() or [])
+                    for row in rows:
+                        row_domain = str(getattr(row, "domain", "") or "")
+                        row_url = str(getattr(row, "url", "") or "")
+                        if (
+                            row_domain in candidates
+                            or _extract_hostname(row_url) in cand_hosts
+                        ) and getattr(row, "is_active", False):
+                            op.update(row.id, {"is_active": False})
+                            self._deactivated_by_us.add(row_domain)
+            except Exception as err:
+                logger.debug("停用本插件站点行跳过：%s", err)
+            self._save_deactivated_set()
+            indexer_module.SPIDER_PARSER_CLASSES.pop(SPIDER_PARSER_NAME, None)
+            indexer_module._SPECIALIZED_SEARCH_ARGUMENTS.pop(SPIDER_PARSER_NAME, None)
+        _restore_domain_hook()
 
     def _site_cfg(self, site_key: str) -> Tuple[str, str, str]:
         """返回指定站的 (base_url, cookie, encoding)。"""
@@ -880,8 +1335,12 @@ class PthdtvSource(_PluginBase):
     # ---- 搜索模块实现 ----
 
     def get_module(self) -> Dict[str, Any]:
-        """声明搜索模块入口，使结果进入 MP 原生搜索与订阅链。"""
-        if not self._enabled:
+        """
+        声明插件源搜索模块入口。
+        站点管理模式（site_mode=True）下返回空字典，统一走站点管理里的 PthdtvSpider 通道，
+        既避免「站点搜索 + 插件全局源」双通道重复抓取，也让勾选/取消勾选站点立即生效。
+        """
+        if not self._enabled or self._site_mode:
             return {}
         return {
             "search_torrents": self.search_torrents,
@@ -936,12 +1395,10 @@ class PthdtvSource(_PluginBase):
                     except Exception as err:
                         logger.warning("%s 搜索失败：%s", SITES[k]["label"], err)
 
-        # 跨站或分页重复 tid 去重
+        # 跨站或分页重复 tid 去重（_search_one_site 内部已按 exclude_vip 过滤）
         dedup: List[Dict[str, Any]] = []
         seen_tids = set()
         for item in collected:
-            if self._exclude_vip and item.get("vip"):
-                continue
             uniq = (item["site_key"], item["tid"])
             if uniq in seen_tids:
                 continue
@@ -955,16 +1412,20 @@ class PthdtvSource(_PluginBase):
         return self.search_torrents(**kwargs)
 
     def _search_one_site(self, site_key: str, keyword: str, page_num: int) -> List[Dict[str, Any]]:
-        """搜索单个站点，带结果缓存与 Cookie 失效检测。"""
+        """搜索单个站点（page_num 为 Discuz 1 起始页码），带结果缓存、分页元数据与 Cookie 失效检测。"""
         cache_key = (site_key, keyword.casefold(), page_num)
+        meta_key = cache_key
         now = time.monotonic()
         with self._cache_lock:
             cached = self._search_cache.get(cache_key)
             if cached and cached[0] > now:
-                return [dict(x) for x in cached[1]]
+                return [dict(x) for x in self._apply_vip_filter(cached[1])]
 
         base_url, _, encoding = self._site_cfg(site_key)
+        page_size = int(SITES[site_key]["page_size"])
         searchid: Optional[str] = None
+        raw_count = 0
+        has_more = False
 
         if page_num == 1:
             url = search_first_url(base_url, keyword, encoding)
@@ -973,19 +1434,20 @@ class PthdtvSource(_PluginBase):
             if self._is_login_redirect(final_url, text):
                 self._last_status[site_key] = "Cookie 失效或未登录（被跳转登录/注册页）"
                 logger.warning("%s 搜索被重定向到登录页，请更新插件里的 Cookie", SITES[site_key]["label"])
+                self._set_page_meta(meta_key, 0, False)
                 return []
             searchid = extract_searchid(final_url) or extract_searchid(url)
+            raw_count, has_more = parse_page_meta(text, page_num, page_size)
             if not searchid:
                 # 少数 Discuz 配置直接 200 渲染搜索页（URL 无 searchid），直接解析当前页
                 items = parse_search_list(text, site_key, base_url)
-                self._store_cache(cache_key, items, None)
+                self._store_cache(cache_key, items, None, meta=(raw_count, has_more if raw_count else False))
                 self._last_status[site_key] = f"搜索正常（无 searchid 直出 {len(items)} 条）"
-                return [dict(x) for x in items]
-            # 跟随 302 后可能停在分页中间页；若请求的就是第 1 页则直接用
+                return [dict(x) for x in self._apply_vip_filter(items)]
             items = parse_search_list(text, site_key, base_url)
-            self._store_cache(cache_key, items, searchid)
-            self._last_status[site_key] = f"正常，本页 {len(items)} 条"
-            return [dict(x) for x in items]
+            self._store_cache(cache_key, items, searchid, meta=(raw_count, has_more))
+            self._last_status[site_key] = f"正常，本页 {len(items)} 条（原始 {raw_count} 条，{'有' if has_more else '无'}下一页）"
+            return [dict(x) for x in self._apply_vip_filter(items)]
 
         # 请求第 2+ 页：需要同关键词第 1 页的 searchid
         first_key = (site_key, keyword.casefold(), 1)
@@ -1000,6 +1462,20 @@ class PthdtvSource(_PluginBase):
                 if first_cached:
                     searchid = first_cached[2]
         if not searchid:
+            # 第 1 页本身无 searchid 直出且确实有第 2 页时，退回带 &page=N 的首搜 URL 尝试
+            if first_cached and first_cached[1]:
+                url = search_first_url(base_url, keyword, encoding) + f"&page={page_num}"
+                status, final_url, raw = self._http_get(site_key, url)
+                text = self._decode_bytes(raw, encoding)
+                if self._is_login_redirect(final_url, text):
+                    self._last_status[site_key] = "Cookie 失效或未登录"
+                    self._set_page_meta(meta_key, 0, False)
+                    return []
+                raw_count, has_more = parse_page_meta(text, page_num, page_size)
+                items = parse_search_list(text, site_key, base_url)
+                self._store_cache(cache_key, items, None, meta=(raw_count, has_more))
+                return [dict(x) for x in self._apply_vip_filter(items)]
+            self._set_page_meta(meta_key, 0, False)
             return []
 
         url = search_page_url(base_url, searchid, page_num)
@@ -1007,12 +1483,38 @@ class PthdtvSource(_PluginBase):
         text = self._decode_bytes(raw, encoding)
         if self._is_login_redirect(final_url, text):
             self._last_status[site_key] = "Cookie 失效或未登录"
+            self._set_page_meta(meta_key, 0, False)
             return []
+        raw_count, has_more = parse_page_meta(text, page_num, page_size)
         items = parse_search_list(text, site_key, base_url)
-        self._store_cache(cache_key, items, searchid)
-        return [dict(x) for x in items]
+        self._store_cache(cache_key, items, searchid, meta=(raw_count, has_more))
+        return [dict(x) for x in self._apply_vip_filter(items)]
 
-    def _store_cache(self, cache_key: Tuple[str, str, int], items: List[Dict[str, Any]], searchid: Optional[str]) -> None:
+    def _apply_vip_filter(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not self._exclude_vip:
+            return [dict(x) for x in items]
+        return [dict(x) for x in items if not x.get("vip")]
+
+    def _set_page_meta(self, meta_key: Tuple[str, str, int], raw_count: int, has_more: bool) -> None:
+        with self._cache_lock:
+            self._page_meta[meta_key] = (int(raw_count), bool(has_more))
+
+    def _get_page_meta(self, site_key: str, keyword: str, page_num: int, filtered_count: int) -> Tuple[int, bool]:
+        """读取某次搜索缓存对应的过滤前条数与 has_more；无记录时保守退回按过滤后条数判断。"""
+        meta_key = (site_key, keyword.casefold(), page_num)
+        with self._cache_lock:
+            meta = self._page_meta.get(meta_key)
+        if meta is not None:
+            return meta
+        return filtered_count, False
+
+    def _store_cache(
+        self,
+        cache_key: Tuple[str, str, int],
+        items: List[Dict[str, Any]],
+        searchid: Optional[str],
+        meta: Optional[Tuple[int, bool]] = None,
+    ) -> None:
         """写入搜索缓存并顺手淘汰过期键，防止长期运行无限增长。"""
         now = time.monotonic()
         expire = now + self._cache_minutes * 60
@@ -1020,11 +1522,15 @@ class PthdtvSource(_PluginBase):
             expired_keys = [k for k, v in self._search_cache.items() if v[0] <= now]
             for k in expired_keys:
                 self._search_cache.pop(k, None)
+                self._page_meta.pop(k, None)
             # 上限保护：最多保留 300 个关键词分页
             if len(self._search_cache) >= 300:
                 for k in sorted(self._search_cache.keys(), key=lambda x: self._search_cache[x][0])[:60]:
                     self._search_cache.pop(k, None)
+                    self._page_meta.pop(k, None)
             self._search_cache[cache_key] = (expire, [dict(x) for x in items], searchid)
+            if meta is not None:
+                self._page_meta[cache_key] = (int(meta[0]), bool(meta[1]))
 
     @staticmethod
     def _is_login_redirect(final_url: str, text: str) -> bool:
@@ -1039,24 +1545,45 @@ class PthdtvSource(_PluginBase):
             return True
         return False
 
-    def _to_torrent_info(self, item: Dict[str, Any]) -> Any:
-        """把内部条目转成宿主 TorrentInfo；enclosure 指向插件按需取种接口并带一次性 nonce。"""
+    def _build_enclosure(self, site_key: str, tid: Any) -> str:
+        """构造指向插件按需取种接口的下载 URL（带随机 nonce 防止 MP 种子文件缓存串页）。"""
         base, api_token = self._callback_base_url()
-        site_key = item["site_key"]
-        tid = item["tid"]
         nonce = uuid.uuid4().hex[:12]
         params = f"r={nonce}"
         if api_token:
             params += f"&apikey={quote(api_token, safe='')}"
-        enclosure = (
-            f"{base}/api/v1/plugin/{self._plugin_id()}/torrent/{site_key}/{tid}?{params}"
-        )
+        return f"{base}/api/v1/plugin/{self._plugin_id()}/torrent/{site_key}/{tid}?{params}"
+
+    def _to_spider_result(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        转成 PthdtvSpider 返回给 IndexerModule 的字典。
+        只允许包含 TorrentInfo 业务字段（site/cookie/site_order 由 IndexerModule.__parse_result 统一注入）。
+        """
+        return {
+            "title": item["title"],
+            "description": item.get("description") or None,
+            "enclosure": self._build_enclosure(item["site_key"], item["tid"]),
+            "page_url": item["page_url"],
+            "size": float(item["size"] or 0),
+            "seeders": 1,
+            "pubdate": item.get("pubdate"),
+            "uploadvolumefactor": 1.0,
+            "downloadvolumefactor": 1.0,
+            "hit_and_run": False,
+            "labels": ["PTHDTV" if item["site_key"] == "tv" else "电影网", "免积分"],
+            "pri_order": int(item.get("site_order") or 0),
+            "category": item.get("category"),
+        }
+
+    def _to_torrent_info(self, item: Dict[str, Any]) -> Any:
+        """把内部条目转成宿主 TorrentInfo（供插件源模式 search_torrents 返回）。"""
+        site_key = item["site_key"]
         return TorrentInfo(
             site=None,
             site_name=item["site_name"],
             title=item["title"],
             description=item["description"] or None,
-            enclosure=enclosure,
+            enclosure=self._build_enclosure(site_key, item["tid"]),
             page_url=item["page_url"],
             size=float(item["size"] or 0),
             seeders=1,  # 非公网站点无做种数统计，给非 0 值避免被前端按 0 做种降权
@@ -1176,6 +1703,8 @@ class PthdtvSource(_PluginBase):
         """返回插件运行与 Cookie 状态摘要（不包含 Cookie 原文）。"""
         return {
             "enabled": self._enabled,
+            "site_mode": self._site_mode,
+            "site_ids": dict(self._site_ids),
             "version": self.plugin_version,
             "sites": {
                 "tv": {
@@ -1206,7 +1735,7 @@ class PthdtvSource(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{
                                     "component": "VSwitch",
                                     "props": {"model": "enabled", "label": "启用插件"},
@@ -1214,7 +1743,20 @@ class PthdtvSource(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "site_mode",
+                                        "label": "显示在站点管理",
+                                        "hint": "在「站点管理」生成两个可勾选站点；关闭则退回插件全局源模式（不可按站勾选）",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{
                                     "component": "VSwitch",
                                     "props": {
@@ -1227,7 +1769,7 @@ class PthdtvSource(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{
                                     "component": "VSwitch",
                                     "props": {"model": "exclude_vip", "label": "过滤 VIP 专属帖"},
@@ -1340,8 +1882,10 @@ class PthdtvSource(_PluginBase):
                             "variant": "tonal",
                             "text": (
                                 "说明：1) 搜索与下载种子在本站不扣积分；插件只读访问，不点内购、不退出登录。"
-                                "2) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开。"
-                                "3) 订阅自动搜索只会调用一次插件源（取第 1 页），可在 MP 设置中开启手动搜索以翻更多页。"
+                                "2) 「显示在站点管理」开启时：两站以「高清剧集网 / 高清电影网」出现在站点管理，默认启用并加入默认搜索/订阅站点列表；"
+                                "在站点管理里勾选或取消勾选即可精确控制搜索哪一站，Cookie 改动在保存本插件后自动同步（也可在站点管理直接改）。"
+                                "3) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开；"
+                                "4) 请勿在站点管理里删除这两个站点，删除后下次保存本插件配置会按插件配置重新创建。"
                             ),
                         },
                     },
@@ -1349,6 +1893,7 @@ class PthdtvSource(_PluginBase):
             },
         ], {
             "enabled": False,
+            "site_mode": True,
             "prefer_torrent": True,
             "exclude_vip": True,
             "tv_base": SITES["tv"]["default_base"],
@@ -1381,6 +1926,12 @@ class PthdtvSource(_PluginBase):
                     {
                         "component": "VCardTitle",
                         "text": f"高清影视论坛源 v{self.plugin_version} · {'已启用' if st['enabled'] else '未启用'}",
+                    },
+                    {
+                        "component": "VCardSubtitle",
+                        "text": (
+                            f"模式：{'站点管理模式（可在站点管理勾选，DB ID：' + ', '.join(str(i) for i in st['site_ids'].values() if i) + '）' if st['site_mode'] and st['enabled'] else ('插件全局源模式（site_mode=False）' if st['enabled'] else '未启用')}"
+                        ),
                     },
                     {"component": "VList", "props": {"lines": "two"}, "content": rows},
                 ],
