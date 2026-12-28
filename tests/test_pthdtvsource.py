@@ -340,6 +340,47 @@ class TestPluginContract(unittest.TestCase):
         self.assertEqual(entry["level"], p.auth_level)
         self.assertFalse(entry["release"])
 
+    def test_size_suffix_g_unit_and_image_attach_priority(self):
+        self.assertEqual(m.parse_size_bytes("Zootopia 9.21G"), round(9.21 * 1024 ** 3))
+        items = m.parse_search_list(
+            '<li class="pbw" id="79129"><h3 class="xs3"><a href="thread-79129-1-1.html">疯狂动物城 国粤英台四语 内封中字 Zootopia.2016.1080p.BluRay.x264.DTS-WiKi 9.21G</a></h3><p><span>2016-3-5 12:00</span></p></li>',
+            "movie",
+            "https://10000.baidubaidu.win",
+        )
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["title"].endswith("DTS-WiKi"))
+        self.assertEqual(items[0]["size"], round(9.21 * 1024 ** 3))
+
+        html = (
+            '<a href="forum.php?mod=attachment&amp;aid=img1&amp;nothumb=yes">下载附件</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=img2&amp;nothumb=yes">下载附件</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=img3&amp;nothumb=yes">下载附件</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=tor1">种子</a>'
+        )
+        urls = m.find_attachment_urls(html, "https://10000.baidubaidu.win")
+        self.assertTrue(urls[0].endswith("aid=tor1"))
+        self.assertEqual(len(urls), 4)
+
+        # api_torrent skips image attachments and returns the .torrent (4th link in raw HTML)
+        p = self._plugin()
+        sample = _make_sample_torrent()
+        thread_html = html.replace("aid=tor1", "aid=tor1&nothumb=yes")
+
+        def fake_get(site_key, url, referer=None):
+            if "viewthread" in url:
+                return 200, url, thread_html.encode("utf-8")
+            if "aid=img" in url:
+                return 200, url, b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+            if "aid=tor1" in url:
+                return 200, url, sample
+            return 404, url, b""
+
+        with patch.object(p, "_http_get", side_effect=fake_get):
+            resp = p.api_torrent("movie", "79129")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.media_type, "application/x-bittorrent")
+        self.assertTrue(m.is_valid_torrent_bytes(resp.body))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

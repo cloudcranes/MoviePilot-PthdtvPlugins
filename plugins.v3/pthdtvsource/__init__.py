@@ -128,8 +128,8 @@ DEFAULT_TRACKERS = [
     "udp://open.stealth.si:80/announce",
 ]
 
-# 大小在标题末尾，如 " 46.22GB"、" 4.09GB "
-_RE_SIZE_TAIL = re.compile(r"\s+(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB)\s*$", re.I)
+# 大小在标题末尾，如 " 46.22GB"、" 4.09GB "、老帖的 " 9.21G"
+_RE_SIZE_TAIL = re.compile(r"\s+(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K)\s*$", re.I)
 # 乱码特征：GBK 被误解码产生的私用区字符 U+E000..U+F8FF 或替换符 U+FFFD
 _RE_MOJIBAKE = re.compile(r"[-�]")
 # 正常发布标题至少要带年份或清晰度特征之一（乱码截断帖两者通常都没有）
@@ -145,9 +145,13 @@ _RE_DESC_TITLE = re.compile(r"◎\s*标\s*题\s*([^\n◎]+)")
 _RE_DESC_ORIG = re.compile(r"◎\s*片\s*名\s*([^\n◎]+)")
 
 _SIZE_MULT = {
+    "K": 1024,
     "KB": 1024,
+    "M": 1024 ** 2,
     "MB": 1024 ** 2,
+    "G": 1024 ** 3,
     "GB": 1024 ** 3,
+    "T": 1024 ** 4,
     "TB": 1024 ** 4,
 }
 
@@ -570,17 +574,25 @@ def parse_search_list(html_text: str, site_key: str, base_url: str) -> List[Dict
 
 
 def find_attachment_urls(thread_html: str, base_url: str) -> List[str]:
-    """从帖子首楼提取新鲜签名的附件下载链接（已处理 `&amp;` 与百分号编码）。"""
-    out: List[str] = []
+    """
+    从帖子首楼提取新鲜签名的附件下载链接（已处理 `&amp;`）。
+    Discuz 图片附件链接带 `nothumb=yes`，种子附件不带；把非图片链接排在前面优先下载。
+    """
+    preferred: List[str] = []
+    others: List[str] = []
     seen = set()
     base = base_url.rstrip("/") + "/"
     for m in _RE_ATTACHMENT.finditer(thread_html or ""):
         u = html.unescape(m.group(1)).strip()
         full = urljoin(base, u)
-        if full not in seen:
-            seen.add(full)
-            out.append(full)
-    return out
+        if full in seen:
+            continue
+        seen.add(full)
+        if "nothumb=yes" in u.lower():
+            others.append(full)
+        else:
+            preferred.append(full)
+    return preferred + others
 
 
 def find_torrent_info_aids(thread_html: str) -> List[str]:
@@ -1111,7 +1123,7 @@ class PthdtvSource(_PluginBase):
         # 1) 优先下载 .torrent 附件（MP 可解析文件清单，便于订阅精确选集）
         if self._prefer_torrent:
             att_urls = find_attachment_urls(text, base_url)
-            for att_url in att_urls[:3]:
+            for att_url in att_urls[:6]:
                 try:
                     a_status, _, a_raw = self._http_get(site_key, att_url, referer=thread_url)
                     if a_status == 200 and is_valid_torrent_bytes(a_raw):
