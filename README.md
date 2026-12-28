@@ -26,9 +26,21 @@
 - 每站独立串行限速（≥1 秒）与搜索结果缓存（默认 20 分钟）。
 - **按需取种**：搜索阶段只解析列表；只有 MP 决定下载某条资源时，才回调插件 HTTP 接口（URL 带随机 nonce 避免 MP FileCache 旧文件缓存干扰）：
   1. 进帖子页实时提取新鲜时间戳签名的附件链接，下载 `.torrent` 二进制；
-  2. 向种子顶层注入公共 Tracker（`announce-list`），**不改变 `info` 字典与 `infohash`**，绕过已失效的官方 `tracker1.itzmx.com`；
-  3. 优先返回 `.torrent` 二进制（MP 可解析文件清单用于订阅精确选集），取不到附件时自动回退到 `torrent_info` 页磁力（去 `dn` 广告前缀、附公共 tracker）。
+  2. 向种子顶层注入公共 Tracker（`announce-list`），**不改变 `info` 字典与 `infohash`**，绕过已失效的官方 `tracker1.itzmx.com`：
+     - 默认内置 **13 个实测可在家庭网络（含 fake-IP 透明代理环境，UDP 全超时场景）出 peer 的 HTTP/HTTPS 公共 Tracker**；
+     - 自动合并原种子的 `announce-list` 与 `announce`，按归一化 URL（小写协议/主机、去默认端口 `:80`/`:443`）去重，每个 tracker 独立一个 tier（配合 qB `announce_to_all_tiers=True` 并行汇报）；
+     - 强制剔除已知失效的 `tracker1.itzmx.com`；
+  3. 优先返回 `.torrent` 二进制（MP 可解析文件清单用于订阅精确选集），取不到附件时自动回退到 `torrent_info` 页磁力（去 `dn` 广告前缀、公共 Tracker 优先、上限 24 条）。
 - 插件配置页可改两站当前可用域名（这两站落地域名变动频繁，改后保存会自动同步到站点管理对应行）。
+
+### 下载器分流与目录配套（v1.2.0+）
+- 两站本质为公共 BT（种子 `private=False`），默认路由到名为 **`bt`** 的下载器（如 `192.168.1.170:8079`）；PT 站点（馒头等）走名为 **`pt`** 的下载器（如 `:8081`）。在 MP「站点管理」里给每个站点选择下载器即可（两站新建行默认填 `bt`；已有非空值不覆盖；为空时保存插件自动补 `bt`）。
+- **手动下载兜底**：MP 前端「下载确认弹窗」在未选择下载器时会提交 `downloader=None` 覆盖站点的 `site_downloader`。插件监听 `ResourceDownload` 事件：对来自这两站的种子，若未显式指定其它下载器，自动把 `site_downloader` 设为 `bt`，并把空保存目录（或默认 `/downloads/qb1`）改为 **`/downloads/qb2`**（若弹窗显式选了其它下载器则尊重手选、不改目录）。
+- **8079 下载器与目录必须满足的条件**（否则文件下在 MP 容器看不到的地方、无法自动整理）：
+  1. 在 MP 下载器 `bt` 设置中关闭「自动分类/自动管理目录」（`config.category=false`），`path_mapping` 保持 `[]`，使 qB 严格使用 MP 传入的 `save_path`（`/downloads/qb2/<分类>`），而不是 qB 全局 TMM 目录；
+  2. 8079 容器挂载 `/vol2/1000/data/movie_pilot_downloads/qb2` 到 `/downloads/qb2`（MP 容器挂载 `/vol2/1000/data/movie_pilot_downloads` 到 `/downloads` 后，两侧路径字符串与物理文件完全一致；切勿把 8079 的 `/downloads` 根目录暴露给 MP 目录监控，以免误扫 SubHub 遗留文件）；
+  3. 在 MP「目录设置」中**保留原有两条 `/downloads/qb1/` 目录不变**，按现有「电影」「电视剧」两条各镜像新增一条（共 4 条），新行的 `download_path` 设为 `/downloads/qb2/`、`monitor_type` 设为 `downloader`（下载器监控）、`priority` 设为 `10`/`11`（大于原 0/1，不影响 PT 默认目录选择），其余 `library_path`、`media_type`、`library_category_folder` 等字段与原行保持一致（这样剧集仍入 `/media/<分类>`、电影仍入 `/media/电影/<分类>`，互不串库，也不会误处理 `/downloads/qb1` 下的 PT 任务）；
+  4. 建议在 8079 qB WebUI 关闭「自动从 URL 添加 tracker」（`add_trackers_from_url_enabled=false`），避免把列表里几十个已超时的 UDP tracker 塞进每个种子。
 
 ## 安装方式（MoviePilot v3）
 
@@ -67,7 +79,7 @@ PLUGIN_LOCAL_REPO_PATHS=/path/to/local-plugin-repo
 | `prefer_torrent` | 默认 `true`：优先返回注入公共 tracker 的 `.torrent`；`false`：直接返回清洗后的磁力链接 |
 | `exclude_vip` | 默认 `true`：过滤标题或简介带 `VIP专属` 的帖子 |
 | `cache_minutes` | 搜索结果缓存分钟数（默认 20） |
-| `extra_trackers` | 附加公共 Tracker 列表（换行分隔） |
+| `extra_trackers` | 附加公共 Tracker 列表（换行分隔；默认 13 个实测 HTTP/HTTPS 可用地址，自动剔除 `tracker1.itzmx.com` 并归一化去重） |
 
 ### 查看插件运行状态
 
@@ -90,5 +102,5 @@ python -I tests/test_pthdtvsource.py
 1. **下载链是否真能拉到数据取决于做种者**：这两站官方 tracker 源站当前不可用，种子靠 DHT / 公共 tracker 找 peer。做种 peer 主要是国内宽带 IP，热门资源较易连上，冷门资源可能无速度。
 2. **订阅分页**：站点管理模式下支持通过 `searchid` 翻页，并受 MP `SEARCH_RESOURCE_PAGES`（默认 1，可在 MP 设置调大）与 `MAX_SEARCH_PAGES` 约束；插件每页原始容量分别为剧集站 50 条、电影站 30 条（过滤后的有效结果可能少于该值，此时宿主会自动停止续页，不会多打无效请求）。如需更深的订阅召回，可在 MP 设置中适当调大 `SEARCH_RESOURCE_PAGES`。
 3. **删除站点行**：若手动在站点管理里删除这两行，下次保存插件配置时会按插件配置重新创建并追加回默认站点列表；若希望彻底移除，请先关闭插件或关闭 `site_mode`。
-4. **与默认下载器的关系**：插件不接管下载器，资源统一走 MP 默认下载器（qBittorrent）并按 MP 下载目录与整理规则入库。
+4. **下载器与目录**：两站默认走 `bt` 下载器（8079）与 `/downloads/qb2/` 目录（需按上文「下载器分流与目录配套」配置目录监控与 `category=false`）；未配置 `bt` 下载器前请勿启用路由，否则 MP 会报「未找到指定的下载器实例」。
 5. **只读纪律**：插件不自动回帖、不点内购下单、不请求退出登录链接；下载附件实测不消耗积分。

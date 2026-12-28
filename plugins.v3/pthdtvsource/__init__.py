@@ -100,12 +100,34 @@ except Exception:
 
     logger = logging.getLogger("PthdtvSource")  # noqa: F401
 
+try:
+    from app.sdk.events import Event, eventmanager  # type: ignore
+    from app.schemas.types import ChainEventType  # type: ignore
+except Exception:  # pragma: no cover - 离线单测环境
+    class Event:  # type: ignore[no-redef]
+        def __init__(self, event_data: Any = None) -> None:
+            self.event_data = event_data
+
+    class ChainEventType:  # type: ignore[no-redef]
+        ResourceDownload = "resource.download"
+
+    class _OfflineEventManager:
+        @staticmethod
+        def register(_etype: Any, **_: Any) -> Any:
+            return lambda fn: fn
+
+    eventmanager = _OfflineEventManager()  # type: ignore
+
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
 SPIDER_PARSER_NAME = "PthdtvSpider"
+
+# 两站为公共 BT（非 PT 私有种子），默认走 BT 下载器（8079）与独立下载目录根
+BT_DOWNLOADER = "bt"
+BT_SAVE_PATH = "/downloads/qb2"
 
 SITES: Dict[str, Dict[str, Any]] = {
     "tv": {
@@ -127,18 +149,33 @@ SITES: Dict[str, Dict[str, Any]] = {
         "category_rule": {"movie": [{"id": 1, "cat": "电影"}]},
     },
 }
+SITE_LABELS = frozenset(meta["label"] for meta in SITES.values())
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+# 全部使用 HTTP/HTTPS 公共 tracker（NAS 网关 fake-IP 下 UDP tracker 实测全部超时；
+# tracker1.itzmx.com 与 openbittorrent:443 已失效，tracker2.itzmx.com 实测自回声不产出非自身 peer，均不放默认列表）
 DEFAULT_TRACKERS = [
     "http://tracker.opentrackr.org:1337/announce",
-    "https://tracker.openbittorrent.com:443/announce",
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.stealth.si:80/announce",
+    "http://tracker.23794.top:6969/announce",
+    "https://tracker.7471.top/announce",
+    "http://tracker.qu.ax:6969/announce",
+    "http://tracker.dler.com:6969/announce",
+    "http://tracker.dler.org:6969/announce",
+    "http://tracker.renfei.net:8080/announce",
+    "https://tracker.pmman.tech/announce",
+    "http://tracker.edkj.club:6969/announce",
+    "https://tracker.jdx3.org/announce",
+    "https://tracker.nekomi.cn/announce",
+    "http://opentracker.lain.moscow:6969/announce",
+    "https://tracker.gcrenwp.top/announce",
 ]
+
+# 已知失效、直接剔除的 tracker 主机名（小写）
+DEAD_TRACKER_HOSTS = frozenset({"tracker1.itzmx.com"})
 
 # 大小在标题末尾，如 " 46.22GB"、" 4.09GB "、老帖的 " 9.21G"
 _RE_SIZE_TAIL = re.compile(r"\s+(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K)\s*$", re.I)
@@ -307,24 +344,88 @@ def infohash_hex(torrent_bytes: bytes) -> str:
     return hashlib.sha1(info_raw).hexdigest()
 
 
+def _norm_tracker_key(url: str) -> str:
+    """归一化 tracker URL 用于去重与输出：协议与主机名转小写、去掉 http:80 / https:443 默认端口。"""
+    raw = (url or "").strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw.lower()
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return raw.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return raw.lower()
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{scheme}://{netloc}{parts.path or ''}{query}"
+
+
+def _is_usable_tracker(url: str) -> bool:
+    """过滤空值与已失效主机名的 tracker（其它协议原样保留由下载器自行处理）。"""
+    s = (url or "").strip()
+    if not s:
+        return False
+    try:
+        host = (urlsplit(s).hostname or "").lower()
+    except ValueError:
+        return False
+    return bool(host) and host not in DEAD_TRACKER_HOSTS
+
+
+def _collect_unique_trackers(candidates: List[Any], limit: Optional[int] = None) -> List[str]:
+    """归一化并去重保序，剔除失效 tracker。"""
+    out: List[str] = []
+    seen = set()
+    for item in candidates or []:
+        s = str(item or "").strip()
+        if not _is_usable_tracker(s):
+            continue
+        k = _norm_tracker_key(s)
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(k)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
 def inject_announce_list(torrent_bytes: bytes, extra_trackers: List[str]) -> bytes:
     """
-    向种子顶层追加 `announce-list`（不影响 info 字典，因此 infohash 完全不变），
-    绕开已挂掉的官方 tracker，让下载器直接走公共 tracker / DHT。
+    向种子顶层追加 `announce-list`（不影响 info 字典，因此 infohash 完全不变）。
+    公共有效 tracker 放前面优先连；合并原 announce-list 与顶层 announce，
+    剔除已失效的 tracker1.itzmx.com，每个 tracker 独立成一个 tier（配合 announce_to_all_tiers=True 并行 announce）。
     """
     obj = bdecode(torrent_bytes)
     if not isinstance(obj, dict) or b"info" not in obj:
         raise ValueError("无效的 .torrent 内容")
-    original_announce = obj.get(b"announce", b"")
-    announce_str = original_announce.decode("utf-8", "ignore") if isinstance(original_announce, bytes) else ""
-    # 去重并保序；官方失效 tracker 放最后当兜底，公共 tracker 放前面优先连
-    tiers: List[bytes] = []
-    for tr in list(extra_trackers or []) + ([announce_str] if announce_str else []):
-        tr = (tr or "").strip()
-        if tr and tr.encode("utf-8") not in tiers:
-            tiers.append(tr.encode("utf-8"))
-    if tiers:
-        obj[b"announce-list"] = [[t] for t in tiers]
+
+    def _as_str(v: Any) -> str:
+        if isinstance(v, bytes):
+            return v.decode("utf-8", "ignore")
+        return str(v) if v else ""
+
+    candidates: List[Any] = list(extra_trackers or [])
+    orig_announce = _as_str(obj.get(b"announce", b""))
+    if orig_announce:
+        candidates.append(orig_announce)
+    for tier in obj.get(b"announce-list") or []:
+        if isinstance(tier, (list, tuple)):
+            for tr in tier:
+                candidates.append(_as_str(tr))
+        else:
+            candidates.append(_as_str(tier))
+
+    trackers = _collect_unique_trackers(candidates)
+    if trackers:
+        obj[b"announce"] = trackers[0].encode("utf-8")
+        obj[b"announce-list"] = [[t.encode("utf-8")] for t in trackers]
     return bencode(obj)
 
 
@@ -895,8 +996,7 @@ def extract_clean_magnet(page_html: str, extra_trackers: Optional[List[str]] = N
         elif k.lower() == "dn" and not clean_dn:
             clean_dn = _clean_dn_from_raw(v)
         elif k.lower() == "tr" and v:
-            if v not in trackers:
-                trackers.append(v)
+            trackers.append(v)
 
     if not xt:
         # 兜底：直接正则找 btih
@@ -905,17 +1005,15 @@ def extract_clean_magnet(page_html: str, extra_trackers: Optional[List[str]] = N
             return None
         xt = "urn:btih:" + mb.group(1).lower()
 
-    for tr in (extra_trackers or []):
-        tr = (tr or "").strip()
-        if tr and tr not in trackers:
-            trackers.append(tr)
+    # 有效公共 tracker 放前面优先连，原页面 tr 作为补充；统一去重并剔除失效地址
+    ordered_trackers = _collect_unique_trackers(list(extra_trackers or []) + trackers, limit=24)
 
     parts = [f"xt={quote(xt, safe=':')}"]
     if clean_dn:
         parts.append(f"dn={quote(clean_dn, safe='')}")
     if xl:
         parts.append(f"xl={xl}")
-    for tr in trackers[:8]:
+    for tr in ordered_trackers:
         parts.append(f"tr={quote(tr, safe='')}")
     return "magnet:?" + "&".join(parts)
 
@@ -1041,6 +1139,52 @@ class PthdtvSource(_PluginBase):
         """获取插件启用状态。"""
         return bool(self._enabled)
 
+    def _is_own_torrent(self, torrent: Any) -> bool:
+        """判断一条资源是否来自本插件接入的两站（按站点名或回调 enclosure URL 识别）。"""
+        if torrent is None:
+            return False
+        site_name = str(getattr(torrent, "site_name", "") or "")
+        if site_name in SITE_LABELS:
+            return True
+        enc = str(getattr(torrent, "enclosure", "") or "")
+        pid = self._plugin_id()
+        if pid and f"/plugin/{pid}/torrent/" in enc:
+            return True
+        return f"/plugin/{PLUGIN_ID_DEFAULT}/torrent/" in enc
+
+    @eventmanager.register(ChainEventType.ResourceDownload, priority=5)
+    def on_resource_download(self, event: Any = None) -> None:
+        """
+        下载前兜底本站路由到 BT 下载器（8079），并把未指定保存目录的任务引导到 `/downloads/qb2` 下。
+        - 修复 MP 手动下载确认弹窗默认提交 `downloader=None` 把 `site_downloader` 清掉的问题；
+        - 用户在弹窗显式选择了其它非空下载器（`data.downloader`）时尊重手选、不强行改保存目录；
+        - 仅当原保存目录为空或仍指向 qb1 默认根目录时才改为 `/downloads/qb2`，避免越权覆盖订阅自定义子目录。
+        """
+        if not self._enabled or event is None or getattr(event, "event_data", None) is None:
+            return
+        data = event.event_data
+        if getattr(data, "cancel", False):
+            return
+        context = getattr(data, "context", None)
+        torrent = getattr(context, "torrent_info", None) if context is not None else None
+        options = getattr(data, "options", None)
+        cur_save = str((options or {}).get("save_path") or "").strip() if isinstance(options, dict) else ""
+        explicit_dl = str(getattr(data, "downloader", None) or "").strip()
+        if not self._is_own_torrent(torrent):
+            return
+
+        if explicit_dl and explicit_dl != BT_DOWNLOADER:
+            # 用户显式手选了其它下载器：不覆盖下载器与目录
+            return
+
+        torrent.site_downloader = BT_DOWNLOADER
+        if isinstance(options, dict):
+            new_save = cur_save
+            if not cur_save or cur_save.rstrip("/") in ("/downloads/qb1",):
+                new_save = BT_SAVE_PATH
+            if new_save and options.get("save_path") != new_save:
+                options["save_path"] = new_save
+
     def stop_service(self) -> None:
         """宿主停用/卸载/关闭前调用：只清理会话与搜索缓存，绝不在关闭流程里改 DB（避免重启后丢失用户勾选）。"""
         global _ACTIVE_PLUGIN
@@ -1136,6 +1280,7 @@ class PthdtvSource(_PluginBase):
                     limit_interval=0,
                     limit_count=0,
                     limit_seconds=0,
+                    downloader=BT_DOWNLOADER,
                 )
                 row = op.get_by_domain(dk)
                 if not ok:
@@ -1147,6 +1292,9 @@ class PthdtvSource(_PluginBase):
                 for col, val in (("cookie", cookie), ("url", url), ("domain", dk)):
                     if val and getattr(row, col, None) != val:
                         patch[col] = val
+                # 只在原下载器为空时补默认 bt，不覆盖用户在站点管理里的显式选择
+                if not str(getattr(row, "downloader", None) or "").strip():
+                    patch["downloader"] = BT_DOWNLOADER
                 if dk in self._deactivated_by_us:
                     self._deactivated_by_us.discard(dk)
                     if not getattr(row, "is_active", False):
@@ -1581,6 +1729,7 @@ class PthdtvSource(_PluginBase):
         return TorrentInfo(
             site=None,
             site_name=item["site_name"],
+            site_downloader=BT_DOWNLOADER,
             title=item["title"],
             description=item["description"] or None,
             enclosure=self._build_enclosure(site_key, item["tid"]),
@@ -1867,8 +2016,8 @@ class PthdtvSource(_PluginBase):
                                     "component": "VTextarea",
                                     "props": {
                                         "model": "extra_trackers",
-                                        "label": "附加公共 Tracker（每行一个，官方 tracker 已挂时靠它找 peer）",
-                                        "rows": 4,
+                                        "label": "附加公共 Tracker（每行一个，自动注入 .torrent 与磁力；已剔除失效与默认端口重复项）",
+                                        "rows": 6,
                                         "auto-grow": True,
                                     },
                                 }],
@@ -1884,8 +2033,10 @@ class PthdtvSource(_PluginBase):
                                 "说明：1) 搜索与下载种子在本站不扣积分；插件只读访问，不点内购、不退出登录。"
                                 "2) 「显示在站点管理」开启时：两站以「高清剧集网 / 高清电影网」出现在站点管理，默认启用并加入默认搜索/订阅站点列表；"
                                 "在站点管理里勾选或取消勾选即可精确控制搜索哪一站，Cookie 改动在保存本插件后自动同步（也可在站点管理直接改）。"
-                                "3) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开；"
-                                "4) 请勿在站点管理里删除这两个站点，删除后下次保存本插件配置会按插件配置重新创建。"
+                                "3) 下载器分流：两站均为公共 BT，新建站点默认指定下载器 bt（8079），下载时若保存目录未指定会自动落到 /downloads/qb2 以便 MP 轮询整理（需在 MP 目录设置里配置 /downloads/qb2/ 的下载器监控与挂载）；"
+                                "在站点管理手动改成其它下载器名称会优先按站点配置走。"
+                                "4) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开；"
+                                "5) 请勿在站点管理里删除这两个站点，删除后下次保存本插件配置会按插件配置重新创建。"
                             ),
                         },
                     },

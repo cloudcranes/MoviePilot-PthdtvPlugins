@@ -165,13 +165,60 @@ class TestParsers(unittest.TestCase):
         # 非 torrent 数据必须被识别出来（防止把论坛 HTML 错误页当种子返回给 MP）
         self.assertFalse(m.is_valid_torrent_bytes(b"<html>error</html>"))
 
-        new_raw = m.inject_announce_list(raw, ["http://tracker.opentrackr.org:1337/announce", "udp://open.stealth.si:80/announce"])
+        new_raw = m.inject_announce_list(
+            raw,
+            [
+                "http://tracker.opentrackr.org:1337/announce",
+                "HTTP://TRACKER.OPENTRACKR.ORG:1337/announce",  # 归一化后重复，只留一条
+                "http://tracker1.itzmx.com:8080/announce",       # 失效官方 tracker，强制剔除
+                "https://tracker.example.com:443/announce",
+            ],
+        )
         self.assertTrue(m.is_valid_torrent_bytes(new_raw))
         self.assertEqual(m.infohash_hex(new_raw), h_before, "注入 tracker 后 infohash 不能改变！")
         obj = m.bdecode(new_raw)
-        tiers_flat = [u.decode() for tier in obj[b"announce-list"] for u in tier]
-        self.assertIn("http://tracker.opentrackr.org:1337/announce", tiers_flat)
-        self.assertIn("http://tracker1.itzmx.com:8080/announce", tiers_flat)
+        tiers = obj[b"announce-list"]
+        self.assertTrue(all(len(t) == 1 for t in tiers), "每个 tracker 必须独立成一个 tier")
+        tiers_flat = [t[0].decode() for t in tiers]
+        self.assertEqual(
+            tiers_flat,
+            ["http://tracker.opentrackr.org:1337/announce", "https://tracker.example.com/announce"],
+        )
+        self.assertFalse(any("tracker1.itzmx.com" in t for t in tiers_flat), "失效 tracker1.itzmx.com 必须剔除")
+        self.assertEqual(obj[b"announce"].decode(), "http://tracker.opentrackr.org:1337/announce")
+
+    def test_inject_preserves_original_announce_list(self):
+        raw_obj = m.bdecode(_make_sample_torrent())
+        raw_obj[b"announce"] = b"http://tracker1.itzmx.com:8080/announce"
+        raw_obj[b"announce-list"] = [
+            [b"https://orig-one.example/announce", b"http://tracker.opentrackr.org:1337/announce"],
+            [b"http://orig-two.example:80/announce"],
+        ]
+        raw = m.bencode(raw_obj)
+        h_before = m.infohash_hex(raw)
+        out = m.inject_announce_list(raw, ["https://tracker.7471.top/announce", "http://orig-two.example/announce"])
+        self.assertEqual(m.infohash_hex(out), h_before)
+        obj = m.bdecode(out)
+        tiers_flat = [t[0].decode() for t in obj[b"announce-list"]]
+        self.assertEqual(
+            tiers_flat,
+            [
+                "https://tracker.7471.top/announce",
+                "http://orig-two.example/announce",  # 先出现的 extra 形式保留，默认 :80 归一化去重
+                "https://orig-one.example/announce",
+                "http://tracker.opentrackr.org:1337/announce",
+            ],
+        )
+        self.assertNotIn("tracker1.itzmx.com", str(tiers_flat))
+
+    def test_default_trackers_are_all_http_https_and_unique(self):
+        self.assertGreaterEqual(len(m.DEFAULT_TRACKERS), 12)
+        keys = [m._norm_tracker_key(t) for t in m.DEFAULT_TRACKERS]
+        self.assertEqual(len(keys), len(set(keys)), "默认 tracker 列表不能有归一化重复项")
+        for t in m.DEFAULT_TRACKERS:
+            self.assertTrue(t.startswith("http://") or t.startswith("https://"), f"默认 tracker 必须为 HTTP(S)：{t}")
+        self.assertNotIn("openbittorrent.com:443", " ".join(m.DEFAULT_TRACKERS))
+        self.assertNotIn("itzmx", " ".join(m.DEFAULT_TRACKERS))
 
     def test_magnet_cleaning(self):
         page = (
@@ -187,6 +234,26 @@ class TestParsers(unittest.TestCase):
         self.assertIn("xl=49630524164", mg)
         self.assertIn("dn=%E6%9C%AB%E6%97%A5%E5%9C%B0%E5%A0%A1.S03", mg)
         self.assertIn("tr=http%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce", mg)
+
+    def test_magnet_tracker_order_dedup_and_limit(self):
+        from urllib.parse import urlsplit, parse_qs
+
+        orig_trs = "".join(f"&tr=http://orig{i}.example/announce" for i in range(10))
+        page = (
+            f'magnet:?xt=urn:btih:27ddb62f5d57aec5bc98ab5bb1f2acb30a80fb24{orig_trs}'
+            f'&tr=http://tracker1.itzmx.com:8080/announce'
+            f'&tr=HTTP://tracker.pmman.tech:80/announce'
+        )
+        extras = ["https://tracker.pmman.tech:443/announce"] + m.DEFAULT_TRACKERS
+        mg = m.extract_clean_magnet(page, extras)
+        trs = parse_qs(urlsplit(mg).query)["tr"]
+        # 默认 13 个 tracker 全部进入磁力（突破旧的 8 条上限），且 extra_trackers 排在原页面 tr 之前
+        self.assertGreaterEqual(len(trs), 13)
+        self.assertEqual(trs[0], "https://tracker.pmman.tech/announce")
+        self.assertFalse(any("tracker1.itzmx.com" in t for t in trs))
+        # 默认端口归一化去重：HTTP://tracker.pmman.tech:80/announce 归一化为 http://tracker.pmman.tech/announce（仅 1 条）
+        http_pmman = [t for t in trs if t.startswith("http://") and "pmman" in t]
+        self.assertEqual(http_pmman, ["http://tracker.pmman.tech/announce"])
 
     def test_attachment_and_torrent_info_extraction(self):
         thtml = (
@@ -735,6 +802,64 @@ class TestSiteMode(unittest.TestCase):
             ok2, msg2 = m.PthdtvSpider(tv_site).test_connection()
             self.assertFalse(ok2)
             self.assertIn("Cookie", msg2)
+
+    def test_site_rows_downloader_bt_default_and_user_override_preserved(self):
+        p = self._enable()
+        rows = list(_FakeSiteOper.rows)
+        self.assertTrue(rows)
+        self.assertTrue(all(r.downloader == "bt" for r in rows))
+
+        # 用户在站点管理手动把某站改成其它下载器：插件保存配置不能覆盖
+        _FakeSiteOper().update(rows[0].id, {"downloader": "custom-dl"})
+        # 老版本已存在的行 downloader 为 NULL/空：补默认 bt
+        _FakeSiteOper().update(rows[1].id, {"downloader": None})
+        p.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "a=b", "cookie_movie": "c=d"})
+        self.assertEqual(_FakeSiteOper.rows[0].downloader, "custom-dl")
+        self.assertEqual(_FakeSiteOper.rows[1].downloader, "bt")
+
+    def test_resource_download_event_routes_own_sites_to_bt(self):
+        p = self._enable()
+
+        def make_event(site_name, enclosure="", explicit_dl=None, site_dl="bt", save_path=None):
+            torrent = types.SimpleNamespace(site_name=site_name, enclosure=enclosure, site_downloader=site_dl)
+            ctx = types.SimpleNamespace(torrent_info=torrent)
+            data = types.SimpleNamespace(
+                context=ctx,
+                downloader=explicit_dl,
+                options={"save_path": save_path, "userid": "u"},
+                cancel=False,
+            )
+            return m.Event(event_data=data), data
+
+        # 1) 手动弹窗把 site_downloader 置 None、data.downloader=None -> 兜底为 bt，save_path 指向 /downloads/qb2
+        ev, data = make_event("高清剧集网", site_dl=None)
+        p.on_resource_download(ev)
+        self.assertEqual(data.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data.options["save_path"], "/downloads/qb2")
+
+        # 2) 用户在弹窗手选了非 bt 的下载器 -> 尊重手选，不改下载器与目录
+        ev2, data2 = make_event("高清电影网", explicit_dl="pt", site_dl=None)
+        p.on_resource_download(ev2)
+        self.assertIsNone(data2.context.torrent_info.site_downloader)
+        self.assertIsNone(data2.options["save_path"])
+
+        # 3) 订阅 / 其它站点（如馒头 PT）不受影响
+        ev3, data3 = make_event("馒头", explicit_dl=None, site_dl="pt")
+        p.on_resource_download(ev3)
+        self.assertEqual(data3.context.torrent_info.site_downloader, "pt")
+        self.assertIsNone(data3.options["save_path"])
+
+        # 4) 插件源模式 enclosure 匹配本插件回调 URL，也兜底；已落在 /downloads/qb2 子目录的自定义路径不改
+        ev4, data4 = make_event("自定义名字", enclosure="http://127.0.0.1:3001/api/v1/plugin/PthdtvSource/torrent/tv/1?r=x", site_dl=None, save_path="/downloads/qb2/国漫")
+        p.on_resource_download(ev4)
+        self.assertEqual(data4.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data4.options["save_path"], "/downloads/qb2/国漫")
+
+        # 5) 插件未启用时不处理
+        p._enabled = False
+        ev5, data5 = make_event("高清剧集网", site_dl=None)
+        p.on_resource_download(ev5)
+        self.assertIsNone(data5.context.torrent_info.site_downloader)
 
 
 if __name__ == "__main__":
