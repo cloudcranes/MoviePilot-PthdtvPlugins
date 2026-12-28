@@ -121,13 +121,15 @@ except Exception:  # pragma: no cover - 离线单测环境
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
 SPIDER_PARSER_NAME = "PthdtvSpider"
 
 # 两站为公共 BT（非 PT 私有种子），默认走 BT 下载器（8079）与独立下载目录根
 BT_DOWNLOADER = "bt"
 BT_SAVE_PATH = "/downloads/qb2"
+# 8079 未挂载 /downloads/qb1（该目录归 8081 目录监控），交给 8079 的任务必须改写掉这些默认根路径
+BT_LEGACY_SAVE_ROOTS = ("/downloads/qb1",)
 
 SITES: Dict[str, Dict[str, Any]] = {
     "tv": {
@@ -394,6 +396,30 @@ def _collect_unique_trackers(candidates: List[Any], limit: Optional[int] = None)
         if limit is not None and len(out) >= limit:
             break
     return out
+
+
+def _align_bt_save_path(cur_save: str) -> str:
+    """
+    把交给 `bt`（8079）的任务保存路径对齐到 `/downloads/qb2`：
+    - 空值 -> `/downloads/qb2`（由 MP 追加媒体分类子目录）；
+    - `/downloads/qb1` 或其子目录（8079 未挂载 qb1）-> 等价平移到 `/downloads/qb2` 对应子路径；
+      （平移后目录行匹配与媒体库入库路径均与原 qb1 规则等价，已实测验证）
+    - 其它自定义路径（含远端存储 URI）保持原样，避免越权改写。
+    """
+    s = str(cur_save or "").strip()
+    if not s:
+        return BT_SAVE_PATH
+    # 带存储前缀（如 smb:/...）或非本地路径不动
+    if ":/" in s and not s.startswith("/"):
+        return s
+    norm = s.rstrip("/")
+    for root in BT_LEGACY_SAVE_ROOTS:
+        r = root.rstrip("/")
+        if norm == r:
+            return BT_SAVE_PATH
+        if norm.startswith(r + "/"):
+            return BT_SAVE_PATH + norm[len(r):]
+    return s
 
 
 def inject_announce_list(torrent_bytes: bytes, extra_trackers: List[str]) -> bytes:
@@ -1152,13 +1178,27 @@ class PthdtvSource(_PluginBase):
             return True
         return f"/plugin/{PLUGIN_ID_DEFAULT}/torrent/" in enc
 
+    def _lookup_site_downloader(self, site_id: Any) -> str:
+        """按 DB 站点 ID 查询站点管理里配置的下载器名称（查不到或离线环境返回空串）。"""
+        if site_id is None:
+            return ""
+        try:
+            _, _, site_oper_cls = self._site_mode_parts()
+            row = site_oper_cls().get(int(site_id))
+            return str(getattr(row, "downloader", None) or "").strip() if row is not None else ""
+        except Exception:
+            return ""
+
     @eventmanager.register(ChainEventType.ResourceDownload, priority=5)
     def on_resource_download(self, event: Any = None) -> None:
         """
-        下载前兜底本站路由到 BT 下载器（8079），并把未指定保存目录的任务引导到 `/downloads/qb2` 下。
-        - 修复 MP 手动下载确认弹窗默认提交 `downloader=None` 把 `site_downloader` 清掉的问题；
-        - 用户在弹窗显式选择了其它非空下载器（`data.downloader`）时尊重手选、不强行改保存目录；
-        - 仅当原保存目录为空或仍指向 qb1 默认根目录时才改为 `/downloads/qb2`，避免越权覆盖订阅自定义子目录。
+        下载前兜底 BT 任务路由到 BT 下载器（8079），并把目录对齐到 8079 可写且 MP 可读的 `/downloads/qb2`：
+        - 本插件两站：默认交 `bt`（修复手动弹窗把 `site_downloader` 清空的问题）；
+        - 其它站点：若 `torrent.site_downloader` 或站点管理配置为 `bt`，也走 `bt`；
+          （修复 `/api/v1/download/` 无条件把 `site_downloader` 覆写为 `downloader` 参数导致回退默认 `pt` 的问题）
+        - 保存目录：当最终交给 `bt` 且 `save_path` 为空时改为 `/downloads/qb2`（MP 自动追加媒体分类子目录）；
+          若指向 `/downloads/qb1` 或其子目录（8079 未挂载 qb1），平移为 `/downloads/qb2` 对应子路径；其它目录不改动；
+        - 用户在弹窗显式手选了非 `bt` 的下载器（`data.downloader`）时尊重手选、不改动。
         """
         if not self._enabled or event is None or getattr(event, "event_data", None) is None:
             return
@@ -1167,21 +1207,31 @@ class PthdtvSource(_PluginBase):
             return
         context = getattr(data, "context", None)
         torrent = getattr(context, "torrent_info", None) if context is not None else None
+        if torrent is None:
+            return
         options = getattr(data, "options", None)
         cur_save = str((options or {}).get("save_path") or "").strip() if isinstance(options, dict) else ""
         explicit_dl = str(getattr(data, "downloader", None) or "").strip()
-        if not self._is_own_torrent(torrent):
-            return
 
         if explicit_dl and explicit_dl != BT_DOWNLOADER:
             # 用户显式手选了其它下载器：不覆盖下载器与目录
             return
 
-        torrent.site_downloader = BT_DOWNLOADER
+        if self._is_own_torrent(torrent):
+            target_dl = BT_DOWNLOADER
+        elif explicit_dl == BT_DOWNLOADER:
+            target_dl = BT_DOWNLOADER
+        else:
+            site_dl = str(getattr(torrent, "site_downloader", None) or "").strip()
+            if not site_dl:
+                site_dl = self._lookup_site_downloader(getattr(torrent, "site", None))
+            if site_dl != BT_DOWNLOADER:
+                return
+            target_dl = BT_DOWNLOADER
+
+        torrent.site_downloader = target_dl
         if isinstance(options, dict):
-            new_save = cur_save
-            if not cur_save or cur_save.rstrip("/") in ("/downloads/qb1",):
-                new_save = BT_SAVE_PATH
+            new_save = _align_bt_save_path(cur_save)
             if new_save and options.get("save_path") != new_save:
                 options["save_path"] = new_save
 
@@ -2033,8 +2083,8 @@ class PthdtvSource(_PluginBase):
                                 "说明：1) 搜索与下载种子在本站不扣积分；插件只读访问，不点内购、不退出登录。"
                                 "2) 「显示在站点管理」开启时：两站以「高清剧集网 / 高清电影网」出现在站点管理，默认启用并加入默认搜索/订阅站点列表；"
                                 "在站点管理里勾选或取消勾选即可精确控制搜索哪一站，Cookie 改动在保存本插件后自动同步（也可在站点管理直接改）。"
-                                "3) 下载器分流：两站均为公共 BT，新建站点默认指定下载器 bt（8079），下载时若保存目录未指定会自动落到 /downloads/qb2 以便 MP 轮询整理（需在 MP 目录设置里配置 /downloads/qb2/ 的下载器监控与挂载）；"
-                                "在站点管理手动改成其它下载器名称会优先按站点配置走。"
+                                "3) 下载器分流：PT 站走 pt（8081），BT 站（含本插件两站及动漫花园、MiKan、Nyaa 等配置为 bt 的站点）走 bt（8079），"
+                                "交给 bt 的任务若未指定保存目录或落在 /downloads/qb1 会自动改到 /downloads/qb2（需配置对应下载器监控目录与容器挂载）；"
                                 "4) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开；"
                                 "5) 请勿在站点管理里删除这两个站点，删除后下次保存本插件配置会按插件配置重新创建。"
                             ),

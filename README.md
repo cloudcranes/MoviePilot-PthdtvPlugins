@@ -33,14 +33,18 @@
   3. 优先返回 `.torrent` 二进制（MP 可解析文件清单用于订阅精确选集），取不到附件时自动回退到 `torrent_info` 页磁力（去 `dn` 广告前缀、公共 Tracker 优先、上限 24 条）。
 - 插件配置页可改两站当前可用域名（这两站落地域名变动频繁，改后保存会自动同步到站点管理对应行）。
 
-### 下载器分流与目录配套（v1.2.0+）
+### 下载器分流与目录配套（v1.2.0+，v1.2.1 完善）
 - 两站本质为公共 BT（种子 `private=False`），默认路由到名为 **`bt`** 的下载器（如 `192.168.1.170:8079`）；PT 站点（馒头等）走名为 **`pt`** 的下载器（如 `:8081`）。在 MP「站点管理」里给每个站点选择下载器即可（两站新建行默认填 `bt`；已有非空值不覆盖；为空时保存插件自动补 `bt`）。
-- **手动下载兜底**：MP 前端「下载确认弹窗」在未选择下载器时会提交 `downloader=None` 覆盖站点的 `site_downloader`。插件监听 `ResourceDownload` 事件：对来自这两站的种子，若未显式指定其它下载器，自动把 `site_downloader` 设为 `bt`，并把空保存目录（或默认 `/downloads/qb1`）改为 **`/downloads/qb2`**（若弹窗显式选了其它下载器则尊重手选、不改目录）。
+- **手动弹窗与目录兜底（`ResourceDownload` 事件，v1.2.1）**：
+  - MP 下载接口 `/api/v1/download/` 与 `/api/v1/download/add` 在弹窗未选下载器时会提交 `downloader=None` 并覆盖站点的 `site_downloader`；插件在下载前事件中重新判定：
+    - 本插件两站：默认交 `bt`（用户显式手选了 `pt` 等其它非空下载器时尊重手选）；
+    - 其它站点：`torrent.site_downloader`（或按 `torrent.site` 查站点管理配置）为 `bt` 时同样交 `bt`，避免动漫花园、MiKan、Nyaa 等在手动弹窗里误落回默认 `pt`；用户显式手选 `bt` 时也强制对齐目录。
+  - **保存目录对齐**：交给 `bt` 的任务，若 `save_path` 为空则设为 `/downloads/qb2`（MP 按目录配置自动追加 `外语电影`、`国漫` 等分类子目录）；若指向 `/downloads/qb1` 或其子目录（8079 未挂载 `qb1`，MP 默认可选目录却常落在 `qb1`），等价平移到 `/downloads/qb2` 对应子路径（实测入库媒体库路径与原 `qb1` 规则完全一致）；其它自定义路径不动。
 - **8079 下载器与目录必须满足的条件**（否则文件下在 MP 容器看不到的地方、无法自动整理）：
   1. 在 MP 下载器 `bt` 设置中关闭「自动分类/自动管理目录」（`config.category=false`），`path_mapping` 保持 `[]`，使 qB 严格使用 MP 传入的 `save_path`（`/downloads/qb2/<分类>`），而不是 qB 全局 TMM 目录；
   2. 8079 容器挂载 `/vol2/1000/data/movie_pilot_downloads/qb2` 到 `/downloads/qb2`（MP 容器挂载 `/vol2/1000/data/movie_pilot_downloads` 到 `/downloads` 后，两侧路径字符串与物理文件完全一致；切勿把 8079 的 `/downloads` 根目录暴露给 MP 目录监控，以免误扫 SubHub 遗留文件）；
   3. 在 MP「目录设置」中**保留原有两条 `/downloads/qb1/` 目录不变**，按现有「电影」「电视剧」两条各镜像新增一条（共 4 条），新行的 `download_path` 设为 `/downloads/qb2/`、`monitor_type` 设为 `downloader`（下载器监控）、`priority` 设为 `10`/`11`（大于原 0/1，不影响 PT 默认目录选择），其余 `library_path`、`media_type`、`library_category_folder` 等字段与原行保持一致（这样剧集仍入 `/media/<分类>`、电影仍入 `/media/电影/<分类>`，互不串库，也不会误处理 `/downloads/qb1` 下的 PT 任务）；
-  4. 建议在 8079 qB WebUI 关闭「自动从 URL 添加 tracker」（`add_trackers_from_url_enabled=false`），避免把列表里几十个已超时的 UDP tracker 塞进每个种子。
+  4. 建议在 8079 qB WebUI 关闭「自动从 URL 添加 tracker」（`add_trackers_from_url_enabled=false`），避免把列表里几十个已超时的 UDP tracker 塞进每个种子；同时可在 8079 开启 `add_trackers_enabled` 并填入同样的 13 个 HTTP/HTTPS 公共 tracker，使不经过本插件接口的磁力/种子（如动漫花园磁力）也能自动补齐有效公共 tracker。
 
 ## 安装方式（MoviePilot v3）
 

@@ -483,6 +483,12 @@ class _FakeSiteOper:
         _FakeSiteOper.rows.append(_FakeRow(**kw))
         return True, "新增站点成功"
 
+    def get(self, sid):
+        for r in self.rows:
+            if r.id == sid:
+                return r
+        return None
+
     def update(self, sid, payload):
         for r in self.rows:
             if r.id == sid:
@@ -860,6 +866,54 @@ class TestSiteMode(unittest.TestCase):
         ev5, data5 = make_event("高清剧集网", site_dl=None)
         p.on_resource_download(ev5)
         self.assertIsNone(data5.context.torrent_info.site_downloader)
+        p._enabled = True
+
+        # 6) 非本插件 BT 站（动漫花园 site_downloader='bt'）订阅/全局搜索 save_path=None -> 改到 /downloads/qb2
+        ev6, data6 = make_event("动漫花园", site_dl="bt", save_path=None)
+        p.on_resource_download(ev6)
+        self.assertEqual(data6.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data6.options["save_path"], "/downloads/qb2")
+
+        # 7) 非本插件 BT 站默认 save_path 指向 /downloads/qb1/动画电影（8079 未挂载 qb1）-> 等价平移到 /downloads/qb2/动画电影
+        ev7, data7 = make_event("动漫花园", site_dl="bt", save_path="/downloads/qb1/动画电影")
+        p.on_resource_download(ev7)
+        self.assertEqual(data7.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data7.options["save_path"], "/downloads/qb2/动画电影")
+
+        # 7b) 精确指向 /downloads/qb1 根目录 -> /downloads/qb2
+        ev7b, data7b = make_event("动漫花园", site_dl="bt", save_path="/downloads/qb1/")
+        p.on_resource_download(ev7b)
+        self.assertEqual(data7b.options["save_path"], "/downloads/qb2")
+
+        # 8) 非本插件 PT 站 save_path=/downloads/qb1/外语电影 -> 保持 qb1 不动
+        ev8, data8 = make_event("馒头", site_dl="pt", save_path="/downloads/qb1/外语电影")
+        p.on_resource_download(ev8)
+        self.assertEqual(data8.context.torrent_info.site_downloader, "pt")
+        self.assertEqual(data8.options["save_path"], "/downloads/qb1/外语电影")
+
+        # 9) 手动下载 /api/v1/download/ 把 site_downloader 清空且 downloader=None：
+        #    通过 torrent.site（站点 ID）查 DB 站点配置回捞 bt（针对非本插件 BT 站）
+        _FakeSiteOper.reset()
+        row = _FakeRow(id=55, name="MiKan", domain="mikan.test", downloader="bt")
+        _FakeSiteOper.rows.append(row)
+        p._site_mode_parts = lambda: (None, None, _FakeSiteOper)
+        ev9, data9 = make_event("MiKan", site_dl=None, save_path=None)
+        data9.context.torrent_info.site = 55
+        p.on_resource_download(ev9)
+        self.assertEqual(data9.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data9.options["save_path"], "/downloads/qb2")
+
+        # 10) 用户在弹窗显式手选 downloader='bt'，即便站点是 PT 站也改写到 /downloads/qb2
+        ev10, data10 = make_event("馒头", explicit_dl="bt", site_dl=None, save_path=None)
+        p.on_resource_download(ev10)
+        self.assertEqual(data10.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data10.options["save_path"], "/downloads/qb2")
+
+        # 11) 显式指定的自定义保存子目录（非 qb1 根）不被覆盖
+        ev11, data11 = make_event("动漫花园", site_dl="bt", save_path="/downloads/custom_keep")
+        p.on_resource_download(ev11)
+        self.assertEqual(data11.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data11.options["save_path"], "/downloads/custom_keep")
 
 
 if __name__ == "__main__":
