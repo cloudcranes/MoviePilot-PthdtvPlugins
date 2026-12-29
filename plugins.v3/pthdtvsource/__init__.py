@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import html
 import re
 import threading
@@ -121,7 +122,7 @@ except Exception:  # pragma: no cover - 离线单测环境
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
 SPIDER_PARSER_NAME = "PthdtvSpider"
 
@@ -130,6 +131,8 @@ BT_DOWNLOADER = "bt"
 BT_SAVE_PATH = "/downloads/qb2"
 # 8079 未挂载 /downloads/qb1（该目录归 8081 目录监控），交给 8079 的任务必须改写掉这些默认根路径
 BT_LEGACY_SAVE_ROOTS = ("/downloads/qb1",)
+# 取种链接 HMAC 签名有效期（秒）：enclosure 不再拼全局 API_TOKEN，改带 exp+sig 短时签名
+ENCLOSURE_SIG_TTL = 7 * 24 * 3600
 
 SITES: Dict[str, Dict[str, Any]] = {
     "tv": {
@@ -403,6 +406,12 @@ def _collect_unique_trackers(candidates: List[Any], limit: Optional[int] = None)
         if limit is not None and len(out) >= limit:
             break
     return out
+
+
+def enclosure_signature(secret: str, site_key: str, tid: str, exp: int) -> str:
+    """取种链接 HMAC-SHA256 签名：绑定 site_key|tid|exp，密钥为宿主 API_TOKEN（只作 HMAC 密钥，不进 URL）。"""
+    msg = f"{site_key}|{tid}|{int(exp)}".encode("utf-8")
+    return hmac.new(str(secret or "").encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
 def _align_bt_save_path(cur_save: str) -> str:
@@ -1107,6 +1116,8 @@ class PthdtvSource(_PluginBase):
         # 每个站点独立锁与最小请求间隔（≥1s），避免并发打论坛搜索接口
         self._rate_locks: Dict[str, threading.Lock] = {k: threading.Lock() for k in SITES}
         self._last_req_ts: Dict[str, float] = {k: 0.0 for k in SITES}
+        # 每站 TLS 证书校验开关：默认开启（verify=True），仅站点证书异常时可在配置按站关闭
+        self._insecure_tls: Dict[str, bool] = {k: False for k in SITES}
         # 每站独立持久 requests.Session（服务端增量 Set-Cookie 会自动更新 sid 等会话键）
         self._sessions: Dict[str, Any] = {}
         self._site_ids: Dict[str, Optional[int]] = {"tv": None, "movie": None}
@@ -1133,6 +1144,10 @@ class PthdtvSource(_PluginBase):
         self._movie_base = (str(cfg.get("movie_base") or "").strip() or SITES["movie"]["default_base"]).rstrip("/")
         self._prefer_torrent = bool(cfg.get("prefer_torrent", True))
         self._exclude_vip = bool(cfg.get("exclude_vip", True))
+        self._insecure_tls = {
+            "tv": bool(cfg.get("tv_insecure_tls")),
+            "movie": bool(cfg.get("movie_insecure_tls")),
+        }
         try:
             self._cache_minutes = max(1, min(120, int(cfg.get("cache_minutes") or 20)))
         except (TypeError, ValueError):
@@ -1205,7 +1220,9 @@ class PthdtvSource(_PluginBase):
           （修复 `/api/v1/download/` 无条件把 `site_downloader` 覆写为 `downloader` 参数导致回退默认 `pt` 的问题）
         - 保存目录：当最终交给 `bt` 且 `save_path` 为空时改为 `/downloads/qb2`（MP 自动追加媒体分类子目录）；
           若指向 `/downloads/qb1` 或其子目录（8079 未挂载 qb1），平移为 `/downloads/qb2` 对应子路径；其它目录不改动；
-        - 用户在弹窗显式手选了非 `bt` 的下载器（`data.downloader`）时尊重手选、不改动。
+        - 用户显式手选了非 `bt` 的下载器（`data.downloader`，或 v3.4 手动弹窗 / 站点管理写在
+          `torrent.site_downloader` 的选择）时尊重手选、不改动；弹窗清空 `site_downloader` 时
+          按 `torrent.site` 回查站点管理行，行内仍为非 bt 下载器则写回该值并保持目录不变。
         """
         if not self._enabled or event is None or getattr(event, "event_data", None) is None:
             return
@@ -1219,19 +1236,28 @@ class PthdtvSource(_PluginBase):
         options = getattr(data, "options", None)
         cur_save = str((options or {}).get("save_path") or "").strip() if isinstance(options, dict) else ""
         explicit_dl = str(getattr(data, "downloader", None) or "").strip()
+        if not explicit_dl:
+            # MP v3.4 手动弹窗（POST /api/v1/download/）与站点管理行的下载器选择写在
+            # torrent.site_downloader（此时事件的 data.downloader 恒为 None），同样视为显式选择
+            explicit_dl = str(getattr(torrent, "site_downloader", None) or "").strip()
+        if not explicit_dl and self._is_own_torrent(torrent):
+            # 手动下载接口会用弹窗的 downloader 覆盖 torrent.site_downloader（未选即为空）：
+            # 回查站点管理行（torrent.site = 站点行 id）仍保留的下载器，避免丢掉站点管理的选择
+            row_dl = self._lookup_site_downloader(getattr(torrent, "site", None))
+            if row_dl and row_dl != BT_DOWNLOADER:
+                # 站点行明确配置了非 bt 下载器：写回 site_downloader（接口已清空）并尊重，不改目录
+                torrent.site_downloader = row_dl
+                return
+            explicit_dl = row_dl
 
         if explicit_dl and explicit_dl != BT_DOWNLOADER:
-            # 用户显式手选了其它下载器：不覆盖下载器与目录
+            # 用户显式手选了其它下载器（弹窗/接口/站点管理/订阅）：不覆盖下载器与目录
             return
 
-        if self._is_own_torrent(torrent):
-            target_dl = BT_DOWNLOADER
-        elif explicit_dl == BT_DOWNLOADER:
+        if self._is_own_torrent(torrent) or explicit_dl == BT_DOWNLOADER:
             target_dl = BT_DOWNLOADER
         else:
-            site_dl = str(getattr(torrent, "site_downloader", None) or "").strip()
-            if not site_dl:
-                site_dl = self._lookup_site_downloader(getattr(torrent, "site", None))
+            site_dl = self._lookup_site_downloader(getattr(torrent, "site", None))
             if site_dl != BT_DOWNLOADER:
                 return
             target_dl = BT_DOWNLOADER
@@ -1435,7 +1461,7 @@ class PthdtvSource(_PluginBase):
         return self.__class__.__name__
 
     def _callback_base_url(self) -> Tuple[str, str]:
-        """计算 MP 容器内部回调本插件 API 的基础地址与 apikey。"""
+        """计算 MP 容器内部回调本插件 API 的基础地址与 API_TOKEN（API_TOKEN 仅作 enclosure 签名密钥，不再拼进 URL）。"""
         port = 3001
         api_token = ""
         try:
@@ -1447,7 +1473,7 @@ class PthdtvSource(_PluginBase):
             pass
         if not api_token:
             try:
-                from app.application.configuration import get_runtime_setting  # type: ignore
+                from app.runtime.settings import get_runtime_setting  # type: ignore
 
                 api_token = str(get_runtime_setting("API_TOKEN") or "")
             except Exception:
@@ -1462,6 +1488,31 @@ class PthdtvSource(_PluginBase):
             except Exception:
                 pass
         return f"http://127.0.0.1:{port}", api_token
+
+    def _enclosure_secret(self) -> str:
+        """enclosure 签名密钥：宿主 API_TOKEN 仅作 HMAC 密钥，不再拼进 URL。"""
+        try:
+            return str(self._callback_base_url()[1] or "")
+        except Exception:
+            return ""
+
+    def _verify_enclosure_access(self, site_key: str, tid: str, exp: str, sig: str, apikey: str) -> bool:
+        """校验取种接口访问权：HMAC 签名（exp+sig）为主，兼容 1.2.2 及更早版本已流出的 apikey 旧链接。"""
+        secret = self._enclosure_secret()
+        if not secret:
+            return False
+        if apikey and hmac.compare_digest(str(apikey).encode("utf-8"), secret.encode("utf-8")):
+            return True
+        if not sig or not exp:
+            return False
+        try:
+            exp_ts = int(exp)
+        except (TypeError, ValueError):
+            return False
+        if exp_ts < int(time.time()):
+            return False
+        expect = enclosure_signature(secret, site_key, str(tid), exp_ts)
+        return hmac.compare_digest(expect.encode("utf-8"), str(sig).encode("utf-8"))
 
     # ---- HTTP 层（带 Cookie 持久化 + 单站串行限速） ----
 
@@ -1502,7 +1553,7 @@ class PthdtvSource(_PluginBase):
     def _http_get(self, site_key: str, url: str, referer: Optional[str] = None) -> Tuple[int, str, bytes]:
         """
         向目标论坛发起 GET 请求并返回 (status_code, final_url, raw_bytes)。
-        独立方法便于离线单测直接替换；禁用环境代理避免论坛流量被意外转发。
+        独立方法便于离线单测直接替换；禁用环境代理避免论坛流量被意外转发；默认校验 TLS 证书。
         """
         sess = self._get_session(site_key)
         headers = {}
@@ -1510,13 +1561,14 @@ class PthdtvSource(_PluginBase):
             headers["Referer"] = referer
 
         lock = self._rate_locks[site_key]
+        verify_tls = not self._insecure_tls.get(site_key, False)
         with lock:
             wait = 1.0 - (time.monotonic() - self._last_req_ts[site_key])
             if wait > 0:
                 time.sleep(wait)
             try:
                 with requests_temp_no_proxy(sess):
-                    resp = sess.get(url, headers=headers, timeout=20, allow_redirects=True, verify=False)
+                    resp = sess.get(url, headers=headers, timeout=20, allow_redirects=True, verify=verify_tls)
             finally:
                 self._last_req_ts[site_key] = time.monotonic()
 
@@ -1751,12 +1803,12 @@ class PthdtvSource(_PluginBase):
         return False
 
     def _build_enclosure(self, site_key: str, tid: Any) -> str:
-        """构造指向插件按需取种接口的下载 URL（带随机 nonce 防止 MP 种子文件缓存串页）。"""
-        base, api_token = self._callback_base_url()
+        """构造指向插件按需取种接口的下载 URL（HMAC 短时签名 + 随机 nonce；不再携带全局 API Token）。"""
+        base, secret = self._callback_base_url()
+        exp = int(time.time()) + ENCLOSURE_SIG_TTL
+        sig = enclosure_signature(secret, site_key, str(tid), exp)
         nonce = uuid.uuid4().hex[:12]
-        params = f"r={nonce}"
-        if api_token:
-            params += f"&apikey={quote(api_token, safe='')}"
+        params = f"r={nonce}&exp={exp}&sig={sig}"
         return f"{base}/api/v1/plugin/{self._plugin_id()}/torrent/{site_key}/{tid}?{params}"
 
     def _to_spider_result(self, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -1811,6 +1863,8 @@ class PthdtvSource(_PluginBase):
                 "path": "/torrent/{site_key}/{tid}",
                 "endpoint": self.api_torrent,
                 "methods": ["GET"],
+                # 取种链接自带 HMAC 签名（exp+sig），不再在 URL 里携带全局 API Token
+                "allow_anonymous": True,
                 "summary": "按需获取高清影视论坛种子/磁力",
             },
             {
@@ -1821,11 +1875,24 @@ class PthdtvSource(_PluginBase):
             },
         ]
 
-    def api_torrent(self, site_key: str, tid: str, r: str = "") -> Response:
-        """实时抓取帖子页，优先返回注入公共 tracker 的 .torrent 字节，兜底返回磁力文本。"""
+    def api_torrent(
+        self,
+        site_key: str,
+        tid: str,
+        r: str = "",
+        exp: str = "",
+        sig: str = "",
+        apikey: str = "",
+    ) -> Response:
+        """
+        实时抓取帖子页，优先返回注入公共 tracker 的 .torrent 字节，兜底返回磁力文本。
+        访问控制：HMAC 签名（exp+sig，由 _build_enclosure 生成），兼容旧链接的 apikey 参数。
+        """
         del r
         if site_key not in SITES or not str(tid).isdigit():
-            return Response(content=b"invalid site_key or tid".encode("utf-8"), status_code=400, media_type="text/plain; charset=utf-8")
+            return Response(content=b"invalid site_key or tid", status_code=400, media_type="text/plain; charset=utf-8")
+        if not self._verify_enclosure_access(site_key, str(tid), exp, sig, apikey):
+            return Response(content=b"invalid or expired signature", status_code=403, media_type="text/plain; charset=utf-8")
         base_url, cookie, encoding = self._site_cfg(site_key)
         if not cookie:
             return Response(
@@ -2054,6 +2121,37 @@ class PthdtvSource(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "tv_insecure_tls",
+                                        "label": "剧集站跳过 TLS 证书校验",
+                                        "hint": "默认校验证书；仅当该站证书异常（自签/过期）导致请求失败时开启",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "movie_insecure_tls",
+                                        "label": "电影站跳过 TLS 证书校验",
+                                        "hint": "同上；两站分别控制",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [{
                                     "component": "VTextField",
@@ -2109,7 +2207,8 @@ class PthdtvSource(_PluginBase):
             "cookie_tv": "",
             "cookie_movie": "",
             "cache_minutes": 20,
-
+            "tv_insecure_tls": False,
+            "movie_insecure_tls": False,
             "extra_trackers": "\n".join(DEFAULT_TRACKERS),
         }
 

@@ -19,10 +19,12 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_FILE = ROOT / "plugins.v3" / "pthdtvsource" / "__init__.py"
@@ -45,6 +47,13 @@ def _load_plugin_module():
 
 
 m = _load_plugin_module()
+
+
+def _signed_api_args(p, site_key: str, tid: str) -> dict:
+    """从插件生成的 enclosure URL 中取出 exp/sig，模拟 MP 下载链按 URL 回调 api_torrent。"""
+    url = p._build_enclosure(site_key, tid)
+    q = dict(parse_qsl(urlsplit(url).query))
+    return {"exp": q.get("exp", ""), "sig": q.get("sig", "")}
 
 
 # ---- 真实页面片段（2026-12-28 抓取自 10002 / 10000） ----
@@ -355,7 +364,7 @@ class TestPluginContract(unittest.TestCase):
             self.assertEqual(len(res_all), 2)
             self.assertEqual({k for k, _ in calls}, {"tv", "movie"})
 
-            # enclosure 指向插件动态路由，且使用容器内部端口与 apikey
+            # enclosure 指向插件动态路由，使用容器内部端口 + HMAC 签名；不再把全局 API_TOKEN 拼进 URL
             t = res_tv[0]
             self.assertIsNone(t.site)
             self.assertEqual(t.site_name, "高清剧集网")
@@ -363,7 +372,13 @@ class TestPluginContract(unittest.TestCase):
                 t.enclosure.startswith("http://127.0.0.1:3001/api/v1/plugin/PthdtvSource/torrent/tv/247524?"),
                 t.enclosure,
             )
-            self.assertIn("apikey=TOKEN", t.enclosure)
+            self.assertNotIn("apikey=", t.enclosure)
+            self.assertNotIn("TOKEN", t.enclosure)
+            qs = dict(parse_qsl(urlsplit(t.enclosure).query))
+            self.assertIn("exp", qs)
+            self.assertEqual(len(qs.get("sig", "")), 32)
+            self.assertTrue(p._verify_enclosure_access("tv", "247524", qs["exp"], qs["sig"], ""))
+            self.assertFalse(p._verify_enclosure_access("tv", "247525", qs["exp"], qs["sig"], ""))
 
             # 缓存生效：同关键词同页二次搜索不再发 HTTP
             calls.clear()
@@ -382,6 +397,8 @@ class TestPluginContract(unittest.TestCase):
             self.assertTrue(a["path"].startswith("/"))
             self.assertFalse(a["path"].startswith(f"/{p._plugin_id()}/"))
             self.assertIn("endpoint", a)
+        torrent_api = next(a for a in apis if a["path"] == "/torrent/{site_key}/{tid}")
+        self.assertTrue(torrent_api.get("allow_anonymous"), "取种路由走 HMAC 签名自校验，需声明 allow_anonymous")
 
         sample = _make_sample_torrent()
         att_html = '<a href="forum.php?mod=attachment&amp;aid=MjQ4MjQ3fDRl%3D%3D">种子</a>'
@@ -391,8 +408,9 @@ class TestPluginContract(unittest.TestCase):
                 return 200, url, sample
             return 200, "https://10002.baidubaidu.win/forum.php?mod=viewthread&tid=247524", att_html.encode("utf-8")
 
-        with patch.object(p, "_http_get", side_effect=fake_get):
-            resp = p.api_torrent("tv", "247524")
+        with patch.object(p, "_http_get", side_effect=fake_get), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp = p.api_torrent("tv", "247524", **_signed_api_args(p, "tv", "247524"))
             self.assertEqual(resp.status_code, 200)
             body = getattr(resp, "body", None)
             self.assertIsNotNone(body)
@@ -411,8 +429,9 @@ class TestPluginContract(unittest.TestCase):
                 return 200, url, ti_html.encode("utf-8")
             return 200, url, '<a href="plugin.php?id=torrent_info:info&amp;aid=248247">ti</a>'.encode("utf-8")
 
-        with patch.object(p_prefer_off, "_http_get", side_effect=fake_get_magnet):
-            resp2 = p_prefer_off.api_torrent("tv", "247524")
+        with patch.object(p_prefer_off, "_http_get", side_effect=fake_get_magnet), \
+             patch.object(p_prefer_off, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp2 = p_prefer_off.api_torrent("tv", "247524", **_signed_api_args(p_prefer_off, "tv", "247524"))
             self.assertEqual(resp2.status_code, 200)
             body2 = getattr(resp2, "body", None)
             self.assertTrue(body2.startswith(b"magnet:"), f"磁力响应首字节必须以 magnet: 开头，实际：{body2[:20]!r}")
@@ -424,12 +443,87 @@ class TestPluginContract(unittest.TestCase):
         def fake_login(site_key, url, referer=None):
             return 200, "https://10002.baidubaidu.win/member.php?mod=register", "<html>注册</html>".encode("utf-8")
 
-        with patch.object(p, "_http_get", side_effect=fake_login):
+        with patch.object(p, "_http_get", side_effect=fake_login), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
             self.assertEqual(p.search_torrents(site={}, keyword="末日地堡", mtype="电视剧", page=0), [])
             self.assertIn("Cookie", p.api_status()["sites"]["tv"]["status"])
+            # api_torrent 必须在同一 mock 作用域内调用：离线测试不得真实访问外网
+            resp = p.api_torrent("tv", "247524", **_signed_api_args(p, "tv", "247524"))
+            self.assertEqual(resp.status_code, 502)
+            self.assertIn("Cookie", getattr(resp, "body", b"").decode("utf-8", "ignore"))
 
-        resp = p.api_torrent("tv", "247524")
-        self.assertEqual(resp.status_code, 502)
+    def test_api_torrent_requires_valid_signature(self):
+        p = self._plugin()
+        with patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            args = _signed_api_args(p, "tv", "247524")
+            # 无签名 / 错签名 / 换 tid / 跨站重放 全部 403，且不得发起任何 HTTP 抓取
+            with patch.object(p, "_http_get", side_effect=AssertionError("非法签名不应发起请求")):
+                self.assertEqual(p.api_torrent("tv", "247524").status_code, 403)
+                self.assertEqual(p.api_torrent("tv", "247524", exp=args["exp"], sig="0" * 32).status_code, 403)
+                self.assertEqual(p.api_torrent("tv", "247525", exp=args["exp"], sig=args["sig"]).status_code, 403)
+                self.assertEqual(p.api_torrent("movie", "247524", exp=args["exp"], sig=args["sig"]).status_code, 403)
+                # 非 ASCII 的 sig / apikey 不得抛异常（compare_digest 需按字节比较），应直接 403
+                self.assertEqual(p.api_torrent("tv", "247524", sig="中文").status_code, 403)
+                self.assertEqual(p.api_torrent("tv", "247524", apikey="中文").status_code, 403)
+            # 过期签名 403
+            expired_exp = int(time.time()) - 10
+            expired_sig = m.enclosure_signature("TOKEN", "tv", "247524", expired_exp)
+            with patch.object(p, "_http_get", side_effect=AssertionError("过期签名不应发起请求")):
+                r = p.api_torrent("tv", "247524", exp=str(expired_exp), sig=expired_sig)
+                self.assertEqual(r.status_code, 403)
+            # 兼容 1.2.2 及更早的旧链接（apikey=API_TOKEN）仍放行（进入正常取种流程 → 页面无附件 502）
+            with patch.object(p, "_http_get", return_value=(200, "https://x/forum.php?mod=viewthread&tid=247524", b"<html></html>")):
+                r = p.api_torrent("tv", "247524", apikey="TOKEN")
+                self.assertEqual(r.status_code, 502)
+            with patch.object(p, "_http_get", side_effect=AssertionError("错误 apikey 不应发起请求")):
+                self.assertEqual(p.api_torrent("tv", "247524", apikey="WRONG").status_code, 403)
+
+    def test_http_get_verifies_tls_by_default_and_opt_out(self):
+        """_http_get 默认 verify=True；仅站点配置了 *_insecure_tls 才对那一站 verify=False。"""
+        p = self._plugin()
+        seen = []
+
+        class _FakeResp:
+            status_code = 200
+            url = "https://example.test/search.php"
+            content = b"<html></html>"
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                seen.append(kwargs.get("verify"))
+                return _FakeResp()
+
+            def close(self):
+                pass
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": fake_requests}):
+            p._http_get("tv", "https://example.test/search.php")
+            self.assertIs(seen[-1], True, "默认必须校验证书")
+
+            p.init_plugin({
+                "enabled": True, "site_mode": False, "cookie_tv": "a=b",
+                "tv_insecure_tls": True,
+            })
+            p._last_req_ts = {"tv": 0.0, "movie": 0.0}
+            p._http_get("tv", "https://example.test/search.php")
+            self.assertIs(seen[-1], False, "按站关闭后该站才 verify=False")
+            p._http_get("movie", "https://example.test/search.php")
+            self.assertIs(seen[-1], True, "未关闭的站仍必须校验")
+            self.assertTrue(p._insecure_tls["tv"])
+            self.assertFalse(p._insecure_tls["movie"])
+            defaults = p.get_form()[1]
+            self.assertFalse(defaults["tv_insecure_tls"])
+            self.assertFalse(defaults["movie_insecure_tls"])
 
     def test_package_metadata_consistent(self):
         import json
@@ -478,8 +572,9 @@ class TestPluginContract(unittest.TestCase):
                 return 200, url, sample
             return 404, url, b""
 
-        with patch.object(p, "_http_get", side_effect=fake_get):
-            resp = p.api_torrent("movie", "79129")
+        with patch.object(p, "_http_get", side_effect=fake_get), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp = p.api_torrent("movie", "79129", **_signed_api_args(p, "movie", "79129"))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.media_type, "application/x-bittorrent")
         self.assertTrue(m.is_valid_torrent_bytes(resp.body))
@@ -949,6 +1044,41 @@ class TestSiteMode(unittest.TestCase):
         p.on_resource_download(ev11)
         self.assertEqual(data11.context.torrent_info.site_downloader, "bt")
         self.assertEqual(data11.options["save_path"], "/downloads/custom_keep")
+
+        # 12) MP v3.4 手动弹窗把用户手选的下载器写进 torrent.site_downloader（data.downloader=None）：
+        #     本插件站点也必须尊重手选，不改回 bt、不改目录
+        ev12, data12 = make_event("高清剧集网", explicit_dl=None, site_dl="pt", save_path="/downloads/qb1/剧集")
+        p.on_resource_download(ev12)
+        self.assertEqual(data12.context.torrent_info.site_downloader, "pt")
+        self.assertEqual(data12.options["save_path"], "/downloads/qb1/剧集")
+
+        # 13) 手选/站点默认 bt 时保持 bt，并按 bt 规则把 qb1 路径平移到 qb2
+        ev13, data13 = make_event("高清电影网", explicit_dl=None, site_dl="bt", save_path="/downloads/qb1/电影")
+        p.on_resource_download(ev13)
+        self.assertEqual(data13.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data13.options["save_path"], "/downloads/qb2/电影")
+
+        # 14) 弹窗把 site_downloader 清空（None）但站点管理行仍配置非 bt 下载器：
+        #     按 torrent.site 回查站点行并写回该下载器，不改目录
+        _FakeSiteOper.reset()
+        row14 = _FakeRow(id=56, name="高清剧集网", domain="tv.test", downloader="custom-dl")
+        _FakeSiteOper.rows.append(row14)
+        p._site_mode_parts = lambda: (None, None, _FakeSiteOper)
+        ev14, data14 = make_event("高清剧集网", explicit_dl=None, site_dl=None, save_path="/downloads/qb1/剧集")
+        data14.context.torrent_info.site = 56
+        p.on_resource_download(ev14)
+        self.assertEqual(data14.context.torrent_info.site_downloader, "custom-dl")
+        self.assertEqual(data14.options["save_path"], "/downloads/qb1/剧集")
+
+        # 15) 同上但站点行仍为 bt：保持默认 bt 路由，并把 qb1 路径平移到 qb2
+        _FakeSiteOper.reset()
+        row15 = _FakeRow(id=57, name="高清电影网", domain="movie.test", downloader="bt")
+        _FakeSiteOper.rows.append(row15)
+        ev15, data15 = make_event("高清电影网", explicit_dl=None, site_dl=None, save_path="/downloads/qb1/电影")
+        data15.context.torrent_info.site = 57
+        p.on_resource_download(ev15)
+        self.assertEqual(data15.context.torrent_info.site_downloader, "bt")
+        self.assertEqual(data15.options["save_path"], "/downloads/qb2/电影")
 
 
 if __name__ == "__main__":

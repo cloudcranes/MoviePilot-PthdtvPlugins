@@ -24,7 +24,7 @@
 ### 两种模式共用能力
 - 自动处理编码差异与列表过滤：GBK / UTF-8 查询编码、GB18030 解码回退、自动过滤乱码截断标题与无影视规格的广告帖、可选过滤 VIP 专属帖。
 - 每站独立串行限速（≥1 秒）与搜索结果缓存（默认 20 分钟）。
-- **按需取种**：搜索阶段只解析列表；只有 MP 决定下载某条资源时，才回调插件 HTTP 接口（URL 带随机 nonce 避免 MP FileCache 旧文件缓存干扰）：
+- **按需取种**：搜索阶段只解析列表；只有 MP 决定下载某条资源时，才回调插件 HTTP 接口（URL 带随机 nonce 避免 MP FileCache 旧文件缓存干扰；v1.2.3 起改用 `exp`+`sig` 的 HMAC 短时签名（7 天有效、绑定站点与 tid），不再把 MP 全局 `API_TOKEN` 拼进 URL；取种路由 `allow_anonymous`，由插件自行验签，旧版 `apikey=` 链接仍兼容）：
   1. 进帖子页实时提取新鲜时间戳签名的附件链接，下载 `.torrent` 二进制；
   2. 向种子顶层注入公共 Tracker（`announce-list`），**不改变 `info` 字典与 `infohash`**，绕过已失效的官方 `tracker1.itzmx.com`：
      - 默认内置 **19 个实测可在家庭网络出 peer 的公共 Tracker（14 个 HTTP/HTTPS + 5 个实测 Working 的 UDP；v1.2.2 起在网关清除残留 nftables 阻断 fake-IP UDP 后重新纳入验证通过的 UDP）**；
@@ -35,9 +35,10 @@
 
 ### 下载器分流与目录配套（v1.2.0+，v1.2.1 完善）
 - 两站本质为公共 BT（种子 `private=False`），默认路由到名为 **`bt`** 的下载器（如 `192.168.1.170:8079`）；PT 站点（馒头等）走名为 **`pt`** 的下载器（如 `:8081`）。在 MP「站点管理」里给每个站点选择下载器即可（两站新建行默认填 `bt`；已有非空值不覆盖；为空时保存插件自动补 `bt`）。
-- **手动弹窗与目录兜底（`ResourceDownload` 事件，v1.2.1）**：
+- **手动弹窗与目录兜底（`ResourceDownload` 事件，v1.2.1 起；v1.2.3 修正手选尊重）**：
   - MP 下载接口 `/api/v1/download/` 与 `/api/v1/download/add` 在弹窗未选下载器时会提交 `downloader=None` 并覆盖站点的 `site_downloader`；插件在下载前事件中重新判定：
-    - 本插件两站：默认交 `bt`（用户显式手选了 `pt` 等其它非空下载器时尊重手选）；
+    - 用户显式手选的非 `bt` 下载器一律尊重：`data.downloader` 为空时，v3.4 手动弹窗 / 站点管理写入 `torrent.site_downloader` 的选择视为显式选择（v1.2.3 修复此前本插件两站会被强制改回 `bt` 的问题）；若手动下载接口把 `site_downloader` 清空（弹窗未选），本插件两站会按 `torrent.site` 回查站点管理行，行内仍为非 `bt` 下载器时写回该值并保持目录不变（v1.2.3 复审补充）；
+    - 本插件两站：未显式手选其它下载器时默认交 `bt`；
     - 其它站点：`torrent.site_downloader`（或按 `torrent.site` 查站点管理配置）为 `bt` 时同样交 `bt`，避免动漫花园、MiKan、Nyaa 等在手动弹窗里误落回默认 `pt`；用户显式手选 `bt` 时也强制对齐目录。
   - **保存目录对齐**：交给 `bt` 的任务，若 `save_path` 为空则设为 `/downloads/qb2`（MP 按目录配置自动追加 `外语电影`、`国漫` 等分类子目录）；若指向 `/downloads/qb1` 或其子目录（8079 未挂载 `qb1`，MP 默认可选目录却常落在 `qb1`），等价平移到 `/downloads/qb2` 对应子路径（实测入库媒体库路径与原 `qb1` 规则完全一致）；其它自定义路径不动。
 - **8079 下载器与目录必须满足的条件**（否则文件下在 MP 容器看不到的地方、无法自动整理）：
@@ -82,6 +83,7 @@ PLUGIN_LOCAL_REPO_PATHS=/path/to/local-plugin-repo
 | `cookie_tv` | **剧集站完整 Cookie**（浏览器 F12 → Network → 任意请求 → Request Headers 的 `Cookie` 整串，需包含 HttpOnly 的 `*_auth`）。保存插件时会自动同步到站点管理的「高清剧集网」 |
 | `cookie_movie` | **电影站完整 Cookie**（同上，两站 Cookie 不通用）。保存插件时会自动同步到站点管理的「高清电影网」 |
 | `tv_base` / `movie_base` | 两站当前可访问域名，默认 `https://10002.baidubaidu.win` / `https://10000.baidubaidu.win` |
+| `tv_insecure_tls` / `movie_insecure_tls` | 默认 `false`（校验证书）：仅当该站证书异常（自签/过期）导致请求失败时，按站开启跳过 TLS 证书校验（v1.2.3 起默认由 `verify=False` 改为校验证书） |
 | `prefer_torrent` | 默认 `true`：优先返回注入公共 tracker 的 `.torrent`；`false`：直接返回清洗后的磁力链接 |
 | `exclude_vip` | 默认 `true`：过滤标题或简介带 `VIP专属` 的帖子 |
 | `cache_minutes` | 搜索结果缓存分钟数（默认 20） |
@@ -110,3 +112,4 @@ python -I tests/test_pthdtvsource.py
 3. **删除站点行**：若手动在站点管理里删除这两行，下次保存插件配置时会按插件配置重新创建并追加回默认站点列表；若希望彻底移除，请先关闭插件或关闭 `site_mode`。
 4. **下载器与目录**：两站默认走 `bt` 下载器（8079）与 `/downloads/qb2/` 目录（需按上文「下载器分流与目录配套」配置目录监控与 `category=false`）；未配置 `bt` 下载器前请勿启用路由，否则 MP 会报「未找到指定的下载器实例」。
 5. **只读纪律**：插件不自动回帖、不点内购下单、不请求退出登录链接；下载附件实测不消耗积分。
+6. **TLS 与取种链接**：v1.2.3 起默认校验 TLS 证书（两站 2026-12 实测证书有效）；取种 enclosure 链接带 7 天有效的 HMAC 签名并绑定站点与 tid，旧链接（`apikey=`）仍可用；签名密钥为 MP 全局 `API_TOKEN`，更换 `API_TOKEN` 后尚未下载的旧 enclosure 链接会失效（重新搜索即可）。
