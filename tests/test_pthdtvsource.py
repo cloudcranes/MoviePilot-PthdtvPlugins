@@ -211,14 +211,44 @@ class TestParsers(unittest.TestCase):
         )
         self.assertNotIn("tracker1.itzmx.com", str(tiers_flat))
 
-    def test_default_trackers_are_all_http_https_and_unique(self):
-        self.assertGreaterEqual(len(m.DEFAULT_TRACKERS), 12)
+    def test_default_trackers_are_http_https_and_verified_udp_unique(self):
+        self.assertGreaterEqual(len(m.DEFAULT_TRACKERS), 19)
         keys = [m._norm_tracker_key(t) for t in m.DEFAULT_TRACKERS]
         self.assertEqual(len(keys), len(set(keys)), "默认 tracker 列表不能有归一化重复项")
+        http_cnt = 0
+        udp_cnt = 0
         for t in m.DEFAULT_TRACKERS:
-            self.assertTrue(t.startswith("http://") or t.startswith("https://"), f"默认 tracker 必须为 HTTP(S)：{t}")
+            if t.startswith("udp://"):
+                udp_cnt += 1
+            else:
+                self.assertTrue(t.startswith("http://") or t.startswith("https://"), f"默认 tracker 协议必须为 HTTP(S) 或 UDP：{t}")
+                http_cnt += 1
+        self.assertGreaterEqual(http_cnt, 12, "HTTP/HTTPS 默认 tracker 不能少于 12 个")
+        self.assertGreaterEqual(udp_cnt, 5, "UDP 默认 tracker 不能少于 5 个已验证可用的地址")
         self.assertNotIn("openbittorrent.com:443", " ".join(m.DEFAULT_TRACKERS))
         self.assertNotIn("itzmx", " ".join(m.DEFAULT_TRACKERS))
+        self.assertNotIn("explodie.org", " ".join(m.DEFAULT_TRACKERS))
+        self.assertNotIn("52ywp.com", " ".join(m.DEFAULT_TRACKERS))
+
+    def test_udp_defaults_injected_as_independent_tiers(self):
+        from urllib.parse import urlsplit, parse_qs
+
+        raw = _make_sample_torrent()
+        h_before = m.infohash_hex(raw)
+        new_raw = m.inject_announce_list(raw, m.DEFAULT_TRACKERS)
+        self.assertEqual(m.infohash_hex(new_raw), h_before, "注入默认 tracker（含 UDP）后 infohash 不能变")
+        obj = m.bdecode(new_raw)
+        tiers = obj[b"announce-list"]
+        self.assertEqual(len(tiers), len(m.DEFAULT_TRACKERS))
+        self.assertTrue(all(len(t) == 1 for t in tiers), "每个默认 tracker（含 UDP）必须独立成一个 tier")
+        flat = [t[0].decode("utf-8") for t in tiers]
+        self.assertTrue(any(t.startswith("udp://") for t in flat), "announce-list 必须包含验证通过的 UDP tracker")
+
+        page = 'magnet:?xt=urn:btih:27ddb62f5d57aec5bc98ab5bb1f2acb30a80fb24&dn=test'
+        mg = m.extract_clean_magnet(page, m.DEFAULT_TRACKERS)
+        trs = parse_qs(urlsplit(mg).query)["tr"]
+        for u in m.DEFAULT_TRACKERS:
+            self.assertIn(u, trs, f"磁力 tr= 中必须包含默认 tracker {u}")
 
     def test_magnet_cleaning(self):
         page = (
@@ -247,13 +277,18 @@ class TestParsers(unittest.TestCase):
         extras = ["https://tracker.pmman.tech:443/announce"] + m.DEFAULT_TRACKERS
         mg = m.extract_clean_magnet(page, extras)
         trs = parse_qs(urlsplit(mg).query)["tr"]
-        # 默认 13 个 tracker 全部进入磁力（突破旧的 8 条上限），且 extra_trackers 排在原页面 tr 之前
-        self.assertGreaterEqual(len(trs), 13)
+        # 默认 tracker 进入磁力（突破旧的 8 条上限）且排在原页面 tr 之前、受 24 条上限保护
+        self.assertGreaterEqual(len(trs), len(m.DEFAULT_TRACKERS))
+        self.assertLessEqual(len(trs), 24)
         self.assertEqual(trs[0], "https://tracker.pmman.tech/announce")
         self.assertFalse(any("tracker1.itzmx.com" in t for t in trs))
-        # 默认端口归一化去重：HTTP://tracker.pmman.tech:80/announce 归一化为 http://tracker.pmman.tech/announce（仅 1 条）
-        http_pmman = [t for t in trs if t.startswith("http://") and "pmman" in t]
-        self.assertEqual(http_pmman, ["http://tracker.pmman.tech/announce"])
+        # 默认端口与协议归一化去重：extras 中的 :443 写法与默认列表里的 https://tracker.pmman.tech 只保留 1 条
+        pmman = [t for t in trs if "pmman.tech" in t]
+        self.assertEqual(pmman, ["https://tracker.pmman.tech/announce"])
+        # 单独验证 HTTP 默认端口归一化（不被 24 条上限截断的位置）
+        mg2 = m.extract_clean_magnet(page, ["http://tracker.pmman.tech:80/announce"])
+        trs2 = parse_qs(urlsplit(mg2).query)["tr"]
+        self.assertEqual([t for t in trs2 if "pmman.tech" in t], ["http://tracker.pmman.tech/announce"])
 
     def test_attachment_and_torrent_info_extraction(self):
         thtml = (

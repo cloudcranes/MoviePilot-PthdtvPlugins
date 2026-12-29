@@ -121,7 +121,7 @@ except Exception:  # pragma: no cover - 离线单测环境
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
 SPIDER_PARSER_NAME = "PthdtvSpider"
 
@@ -158,8 +158,9 @@ UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-# 全部使用 HTTP/HTTPS 公共 tracker（NAS 网关 fake-IP 下 UDP tracker 实测全部超时；
-# tracker1.itzmx.com 与 openbittorrent:443 已失效，tracker2.itzmx.com 实测自回声不产出非自身 peer，均不放默认列表）
+# HTTP/HTTPS + 已验证公共 UDP tracker（网关 192.168.1.2 OpenClash fake-IP UDP 放行后实测）：
+# 14 个 HTTP/HTTPS 与 5 个 UDP（stealth.si / demonii / tracker.cl / opentrackr / dler.org）在 qB 8079 独立 tier 下均实测出非自身 peer；
+# tracker1.itzmx.com、openbittorrent:443、explodie.org、52ywp.com、exodus.desync.com 等实测失效或全超时，不放默认列表。
 DEFAULT_TRACKERS = [
     "http://tracker.opentrackr.org:1337/announce",
     "http://tracker.23794.top:6969/announce",
@@ -174,6 +175,12 @@ DEFAULT_TRACKERS = [
     "https://tracker.nekomi.cn/announce",
     "http://opentracker.lain.moscow:6969/announce",
     "https://tracker.gcrenwp.top/announce",
+    "https://tracker.aburaya.live/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker2.dler.org:80/announce",
 ]
 
 # 已知失效、直接剔除的 tracker 主机名（小写）
@@ -998,7 +1005,7 @@ def _clean_dn_from_raw(raw_dn: str) -> str:
 
 def extract_clean_magnet(page_html: str, extra_trackers: Optional[List[str]] = None) -> Optional[str]:
     """
-    从 `torrent_info` 页提取磁力并清洗：
+    从 `torrent_info` 页提取磁力并清洗（公共 UDP 已含在 extra_trackers/DEFAULT_TRACKERS 中时一并写入 tr=）：
     - `html.unescape` 还原 `&amp;`；
     - 保留 xt/xl，重写干净的 `dn=`（去广告）；
     - 附加可用公共 tracker（`&tr=`）帮助 DHT/公共 tracker 冷启动。

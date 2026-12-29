@@ -27,7 +27,7 @@
 - **按需取种**：搜索阶段只解析列表；只有 MP 决定下载某条资源时，才回调插件 HTTP 接口（URL 带随机 nonce 避免 MP FileCache 旧文件缓存干扰）：
   1. 进帖子页实时提取新鲜时间戳签名的附件链接，下载 `.torrent` 二进制；
   2. 向种子顶层注入公共 Tracker（`announce-list`），**不改变 `info` 字典与 `infohash`**，绕过已失效的官方 `tracker1.itzmx.com`：
-     - 默认内置 **13 个实测可在家庭网络（含 fake-IP 透明代理环境，UDP 全超时场景）出 peer 的 HTTP/HTTPS 公共 Tracker**；
+     - 默认内置 **19 个实测可在家庭网络出 peer 的公共 Tracker（14 个 HTTP/HTTPS + 5 个实测 Working 的 UDP；v1.2.2 起在网关清除残留 nftables 阻断 fake-IP UDP 后重新纳入验证通过的 UDP）**；
      - 自动合并原种子的 `announce-list` 与 `announce`，按归一化 URL（小写协议/主机、去默认端口 `:80`/`:443`）去重，每个 tracker 独立一个 tier（配合 qB `announce_to_all_tiers=True` 并行汇报）；
      - 强制剔除已知失效的 `tracker1.itzmx.com`；
   3. 优先返回 `.torrent` 二进制（MP 可解析文件清单用于订阅精确选集），取不到附件时自动回退到 `torrent_info` 页磁力（去 `dn` 广告前缀、公共 Tracker 优先、上限 24 条）。
@@ -44,7 +44,9 @@
   1. 在 MP 下载器 `bt` 设置中关闭「自动分类/自动管理目录」（`config.category=false`），`path_mapping` 保持 `[]`，使 qB 严格使用 MP 传入的 `save_path`（`/downloads/qb2/<分类>`），而不是 qB 全局 TMM 目录；
   2. 8079 容器挂载 `/vol2/1000/data/movie_pilot_downloads/qb2` 到 `/downloads/qb2`（MP 容器挂载 `/vol2/1000/data/movie_pilot_downloads` 到 `/downloads` 后，两侧路径字符串与物理文件完全一致；切勿把 8079 的 `/downloads` 根目录暴露给 MP 目录监控，以免误扫 SubHub 遗留文件）；
   3. 在 MP「目录设置」中**保留原有两条 `/downloads/qb1/` 目录不变**，按现有「电影」「电视剧」两条各镜像新增一条（共 4 条），新行的 `download_path` 设为 `/downloads/qb2/`、`monitor_type` 设为 `downloader`（下载器监控）、`priority` 设为 `10`/`11`（大于原 0/1，不影响 PT 默认目录选择），其余 `library_path`、`media_type`、`library_category_folder` 等字段与原行保持一致（这样剧集仍入 `/media/<分类>`、电影仍入 `/media/电影/<分类>`，互不串库，也不会误处理 `/downloads/qb1` 下的 PT 任务）；
-  4. 建议在 8079 qB WebUI 关闭「自动从 URL 添加 tracker」（`add_trackers_from_url_enabled=false`），避免把列表里几十个已超时的 UDP tracker 塞进每个种子；同时可在 8079 开启 `add_trackers_enabled` 并填入同样的 13 个 HTTP/HTTPS 公共 tracker，使不经过本插件接口的磁力/种子（如动漫花园磁力）也能自动补齐有效公共 tracker。
+  4. 建议在 8079 qB WebUI 关闭「自动从 URL 添加 tracker」（`add_trackers_from_url_enabled=false`），避免把订阅源列表里大量已超时的 UDP tracker 塞进每个种子；同时可在 8079 开启 `add_trackers_enabled` 并填入同样的 19 个公共 tracker（14 个 HTTP/HTTPS + 5 个实测 Working 的 UDP），使不经过本插件接口的磁力/种子（如动漫花园磁力）也能自动补齐有效公共 tracker。注意两点：
+     - 若网关为 OpenClash fake-IP 模式，须确保没有第三方 nftables 规则拦截转发链到 `198.18.0.0/15` 的 UDP（例如旧 Open-Box 停用后残留的 `table inet openbox` 中匹配 `openbox-tun` 的丢弃规则，OpenClash 的 TUN 设备名为 `utun`）；同时建议在 OpenClash 自定义规则中将这些 tracker 域名置顶设为 `DIRECT`，防止代理机场节点丢弃 BT UDP 流量。
+     - 通过 Web API `addTrackers` 手动给**已存在**的种子追加 tracker 会全部落进 `tier 0`（在 `announce_to_all_trackers=false` 时按 BEP-12 被当作首个成功者的备胎而不再汇报），且不要在一次运行会话中高频批量调用 `editTracker` 或把 `max_concurrent_http_announces` 调得太小（保持 `50` 左右）；新增 tracker 应交给全局 `add_trackers` 或插件注入的 `announce-list`（天然每个独立 tier），必要时重启一次下载器使配置干净加载。
 
 ## 安装方式（MoviePilot v3）
 
@@ -83,7 +85,7 @@ PLUGIN_LOCAL_REPO_PATHS=/path/to/local-plugin-repo
 | `prefer_torrent` | 默认 `true`：优先返回注入公共 tracker 的 `.torrent`；`false`：直接返回清洗后的磁力链接 |
 | `exclude_vip` | 默认 `true`：过滤标题或简介带 `VIP专属` 的帖子 |
 | `cache_minutes` | 搜索结果缓存分钟数（默认 20） |
-| `extra_trackers` | 附加公共 Tracker 列表（换行分隔；默认 13 个实测 HTTP/HTTPS 可用地址，自动剔除 `tracker1.itzmx.com` 并归一化去重） |
+| `extra_trackers` | 附加公共 Tracker 列表（换行分隔；默认 19 个实测可用地址：14 个 HTTP/HTTPS + 5 个 UDP，自动剔除 `tracker1.itzmx.com` 并归一化去重） |
 
 ### 查看插件运行状态
 

@@ -3,7 +3,7 @@
     "name": "高清影视论坛源",
     "description": "接入高清剧集网（PTHDTV）与高清电影网，支持 MoviePilot 手动搜索与订阅按需取种。",
     "labels": "搜索,资源源,高清影视",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/CustomIndexer.png",
     "author": "cloudcranes",
     "level": 1,
@@ -13,7 +13,8 @@
       "v1.0.0": "初始版本：支持剧集站（UTF-8）与电影站（GBK）搜索、按媒体类型分流、缓存与限速、Cookie 失效检测、按需实时抓取签名附件并注入公共 Tracker（infohash 不变），支持磁力兜底。",
       "v1.1.0": "新增站点管理模式（默认开启）：在 MP 站点管理中生成「高清剧集网」(10002.baidubaidu.win) 与「高清电影网」(10000.baidubaidu.win) 两个可勾选站点（默认启用），通过宿主自定义解析器 PthdtvSpider 处理 GBK/searchid/翻页与 test_connection；支持按站勾选隔离、订阅分页抓取，关闭插件全局搜索模块入口避免重复结果。",
       "v1.2.0": "下载器分流与 Tracker 池扩容：两站为公共 BT，新建/未指定下载器的站点行默认走 bt 下载器（8079），并通过 ResourceDownload 事件修复手动下载弹窗清空 site_downloader 的问题（未显式手选其它下载器时兜底为 bt 并引导 save_path 到 /downloads/qb2）；默认 Tracker 替换为 NAS 实测可出 peer 的 13 个 HTTP/HTTPS 公共 Tracker（移除 UDP、失效 tracker1.itzmx.com 与故障 openbittorrent:443），announce-list 合并原分层与 announce 并独立 tier 去重，磁力 tracker 上限放宽至 24。",
-      "v1.2.1": "BT 下载目录与手动弹窗归属兜底完善：ResourceDownload 事件兜底范围扩展到所有判定为 bt 下载器的站点（含动漫花园、MiKan、Nyaa 等），修复手动下载弹窗清空 site_downloader 导致 BT 站误落默认 pt 或保存路径落到 8079 未挂载的 /downloads/qb1 的问题；交 bt 且保存目录为空或位于 /downloads/qb1 根下时统一改到 /downloads/qb2 以便自动整理入库。"
+      "v1.2.1": "BT 下载目录与手动弹窗归属兜底完善：ResourceDownload 事件兜底范围扩展到所有判定为 bt 下载器的站点（含动漫花园、MiKan、Nyaa 等），修复手动下载弹窗清空 site_downloader 导致 BT 站误落默认 pt 或保存路径落到 8079 未挂载的 /downloads/qb1 的问题；交 bt 且保存目录为空或位于 /downloads/qb1 根下时统一改到 /downloads/qb2 以便自动整理入库。",
+      "v1.2.2": "默认 Tracker 池恢复公共 UDP 并扩容：清理网关 OpenClash fake-IP UDP 被旧 nftables 规则拦截的问题后，经 qB 8079 原生 libtorrent 实测保留 14 个 HTTP/HTTPS + 5 个稳定 Working 的 UDP 公共 Tracker（全部在 announce-list 中独立成 tier 并行汇报），新增 aburaya.live，移除全超时/不稳定的 UDP 条目。"
     }
   }
 }
