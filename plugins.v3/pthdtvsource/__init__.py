@@ -122,9 +122,12 @@ except Exception:  # pragma: no cover - 离线单测环境
 
 # ---------- 站点常量与正则 ----------
 
-PLUGIN_VERSION = "1.2.3"
+PLUGIN_VERSION = "1.2.4"
 PLUGIN_ID_DEFAULT = "PthdtvSource"
 SPIDER_PARSER_NAME = "PthdtvSpider"
+# 宿主 SearchScan 通过 classmethod get_search_page_size 取单页容量（拿不到站点信息），
+# 两站单页容量分别为 50/30，只能返回较小值 30：返回 50 会让电影站 30 条的页永远被判为末页。
+SPIDER_PAGE_SIZE = 30
 
 # 两站为公共 BT（非 PT 私有种子），默认走 BT 下载器（8079）与独立下载目录根
 BT_DOWNLOADER = "bt"
@@ -133,6 +136,10 @@ BT_SAVE_PATH = "/downloads/qb2"
 BT_LEGACY_SAVE_ROOTS = ("/downloads/qb1",)
 # 取种链接 HMAC 签名有效期（秒）：enclosure 不再拼全局 API_TOKEN，改带 exp+sig 短时签名
 ENCLOSURE_SIG_TTL = 7 * 24 * 3600
+# 瞬态错误重试：每次请求最多 3 次尝试（间隔 ≥1s，遵守 Retry-After 但封顶 5s）
+HTTP_RETRY_STATUSES = (429, 500, 502, 503, 504)
+# 附件探测流式读取上限：超过即中止，避免把图片/压缩包整包读入
+ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024
 
 SITES: Dict[str, Dict[str, Any]] = {
     "tv": {
@@ -155,6 +162,10 @@ SITES: Dict[str, Dict[str, Any]] = {
     },
 }
 SITE_LABELS = frozenset(meta["label"] for meta in SITES.values())
+
+
+class SiteSearchError(RuntimeError):
+    """站点搜索失败（HTTP 非 200 / Cookie 失效跳转登录页）：抛给 PthdtvSpider 作为 error_flag，禁止写缓存。"""
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -189,8 +200,8 @@ DEFAULT_TRACKERS = [
 # 已知失效、直接剔除的 tracker 主机名（小写）
 DEAD_TRACKER_HOSTS = frozenset({"tracker1.itzmx.com"})
 
-# 大小在标题末尾，如 " 46.22GB"、" 4.09GB "、老帖的 " 9.21G"
-_RE_SIZE_TAIL = re.compile(r"\s+(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K)\s*$", re.I)
+# 大小在标题末尾，如 " 46.22GB"、" 4.09GB "、老帖的 " 9.21G"；单字母 K 不收（避免把标题末尾 4K/8K 当 4KB/8KB）
+_RE_SIZE_TAIL = re.compile(r"\s+(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M)\s*$", re.I)
 # 乱码特征：GBK 被误解码产生的私用区字符 U+E000..U+F8FF 或替换符 U+FFFD
 _RE_MOJIBAKE = re.compile(r"[-�]")
 # 正常发布标题至少要带年份或清晰度特征之一（乱码截断帖两者通常都没有）
@@ -489,16 +500,6 @@ def discuz_page(page: Any) -> int:
     return max(0, p) + 1
 
 
-def site_hostname(url: str) -> str:
-    """从站点地址中提取小写 hostname（兼容不带协议头的输入）。"""
-    raw = (url or "").strip()
-    if not raw:
-        return ""
-    if "://" not in raw:
-        raw = "http://" + raw
-    return (urlparse(raw).hostname or "").lower().rstrip(".")
-
-
 def parse_has_more(html_text: str, current_page: int) -> Optional[bool]:
     """
     根据 Discuz 搜索结果分页栏判断是否存在下一页。
@@ -562,6 +563,41 @@ def _extract_hostname(url_or_domain: Any) -> str:
     return (urlsplit("//" + netloc).hostname or "").lower()
 
 
+def _cookie_digest(cookie: str) -> str:
+    """插件配置 Cookie 摘要（只存哈希，用于判断配置是否变更，不落 Cookie 原文）。"""
+    return hashlib.md5(str(cookie or "").encode("utf-8", "ignore")).hexdigest()
+
+
+def _url_origin(url_or_domain: Any) -> Optional[Tuple[str, str, int]]:
+    """归一化 http(s) URL 的同源标识 (scheme, hostname, 端口)；非 http(s)、含 userinfo 或端口非法返回 None。"""
+    try:
+        parts = urlsplit(str(url_or_domain or "").strip())
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return None
+        host = (parts.hostname or "").lower()
+        if not host or parts.username is not None or parts.password is not None:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, int(port)
+
+
+def _is_retryable_error(err: BaseException) -> bool:
+    """判断异常是否属于可重试的传输层错误（requests 异常或 OSError/TimeoutError）。"""
+    if isinstance(err, (OSError, TimeoutError)):
+        return True
+    try:
+        import requests
+
+        return isinstance(err, requests.exceptions.RequestException)
+    except Exception:
+        return False
+
+
 # ---- 站点管理模式运行时钩子（模块级单份，幂等装卸） ----
 
 _ACTIVE_PLUGIN: Optional["PthdtvSource"] = None
@@ -584,8 +620,13 @@ def _install_domain_hook(indexer_cls: Any) -> None:
     current = getattr(indexer_cls, "get_site_domain", None)
     if current is _wrapped_get_site_domain:
         return
-    if _ORIG_GET_SITE_DOMAIN is None:
-        _ORIG_GET_SITE_DOMAIN = current
+    # 重载后旧模块的 wrapper 可能仍挂在宿主类上：沿 _pthdtv_orig 解包到真正的原函数，避免每次重载叠一层
+    orig = getattr(current, "_pthdtv_orig", None) or current
+    _ORIG_GET_SITE_DOMAIN = orig
+    try:
+        setattr(_wrapped_get_site_domain, "_pthdtv_orig", orig)
+    except Exception:
+        pass
     indexer_cls.get_site_domain = staticmethod(_wrapped_get_site_domain)
     _PATCHED_DOMAIN_OWNER = indexer_cls
 
@@ -635,9 +676,9 @@ class PthdtvSpider:
 
     @classmethod
     def get_search_page_size(cls, keyword: Optional[str] = None) -> Optional[int]:
-        """声明支持分页（非 None 才会进入 SearchScan 的逐页抓取）。"""
+        """声明支持分页（非 None 才会进入 SearchScan 的逐页抓取）；返回两站较小单页容量 30（见 SPIDER_PAGE_SIZE）。"""
         del keyword
-        return 30
+        return SPIDER_PAGE_SIZE
 
     def _site_key(self) -> Optional[str]:
         sk = self._indexer.get("pthdtv_site_key")
@@ -678,6 +719,12 @@ class PthdtvSpider:
             self.error_detail = "无法识别站点属于剧集网还是电影网"
             _report_page_meta(0, False)
             return True, []
+        # 与插件源模式一致：按 mtype 只查对应站，避免电视剧搜索去打电影站（反之亦然）
+        if (site_key == "tv" and mtype_val in {"电影", "movie"}) or (
+            site_key == "movie" and mtype_val in {"电视剧", "tv", "series"}
+        ):
+            _report_page_meta(0, False)
+            return False, []
         if not kw:
             # 站点浏览/后台 RSS 刷新传空关键词：不抓论坛列表页，避免意外流量
             _report_page_meta(0, False)
@@ -719,7 +766,7 @@ class PthdtvSpider:
         if plugin is None:
             return False, "请先在插件配置中启用「高清影视论坛源」插件"
         base_url, plugin_cookie, encoding = plugin._site_cfg(site_key)
-        cookie = str(self._indexer.get("cookie") or plugin_cookie or "").strip()
+        cookie = str(self._indexer.get("cookie") or plugin._effective_cookie(site_key) or plugin_cookie or "").strip()
         if not cookie:
             return False, f"{label} 未配置 Cookie（可在插件配置中填写后保存自动同步）"
         try:
@@ -765,7 +812,10 @@ def extract_tid(href: str) -> Optional[str]:
     m = _RE_TID_QS.search(href)
     if m:
         return m.group(1)
-    path = urlparse(href).path
+    try:
+        path = urlparse(href).path
+    except ValueError:
+        return None
     m = _RE_TID_HTML.search(path)
     return m.group(1) if m else None
 
@@ -777,8 +827,13 @@ def parse_size_bytes(text: str) -> int:
     m = _RE_SIZE_TAIL.search(text.strip())
     if not m:
         return 0
-    val, unit = float(m.group(1)), m.group(2).upper()
-    return round(val * _SIZE_MULT[unit])
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return 0
+    if val != val or val > 1e15:  # NaN 或溢出（超长数字串转 float 为 inf）直接放弃
+        return 0
+    return round(val * _SIZE_MULT[m.group(2).upper()])
 
 
 def parse_pubdate(text: str) -> Optional[str]:
@@ -927,7 +982,7 @@ def parse_search_list(html_text: str, site_key: str, base_url: str) -> List[Dict
     for raw in parser.items:
         href = raw.get("href") or ""
         tid = (raw.get("id_attr") or "").strip()
-        if not tid.isdigit():
+        if not (tid.isascii() and tid.isdigit()):
             tid = extract_tid(href) or ""
         if not tid or tid in seen_tids:
             continue
@@ -938,8 +993,6 @@ def parse_search_list(html_text: str, site_key: str, base_url: str) -> List[Dict
         m_size = _RE_SIZE_TAIL.search(title_raw)
         size = parse_size_bytes(title_raw)
         title = title_raw[:m_size.start()].strip() if m_size else title_raw
-        if size == 0 and m_size:
-            size = round(float(m_size.group(1)) * _SIZE_MULT[m_size.group(2).upper()])
 
         # 过滤乱码帖与明显非影视标题（部分老帖标题被截断成乱码，但首楼正文正常，这里默认不选它）
         if _RE_MOJIBAKE.search(title):
@@ -978,14 +1031,24 @@ def find_attachment_urls(thread_html: str, base_url: str) -> List[str]:
     """
     从帖子首楼提取新鲜签名的附件下载链接（已处理 `&amp;`）。
     Discuz 图片附件链接带 `nothumb=yes`，种子附件不带；把非图片链接排在前面优先下载。
+    仅接受与站点同源的 http(s) 附件链接（scheme、主机名、有效端口三者均一致），
+    丢弃帖子正文里的站外 URL 与降级链接（避免 Cookie 被带到非预期端口/协议或 SSRF）。
     """
     preferred: List[str] = []
     others: List[str] = []
     seen = set()
     base = base_url.rstrip("/") + "/"
+    base_origin = _url_origin(base_url)
+    if base_origin is None:
+        return []
     for m in _RE_ATTACHMENT.finditer(thread_html or ""):
         u = html.unescape(m.group(1)).strip()
-        full = urljoin(base, u)
+        try:
+            full = urljoin(base, u)
+        except ValueError:
+            continue
+        if _url_origin(full) != base_origin:
+            continue
         if full in seen:
             continue
         seen.add(full)
@@ -1129,6 +1192,15 @@ class PthdtvSource(_PluginBase):
                 self._deactivated_by_us = {str(x) for x in saved}
         except Exception:
             pass
+        # 上次同步到站点行的插件配置 Cookie 摘要：区分「插件配置改了要同步」与「站点行被手改要保留」
+        self._cookie_hashes: Dict[str, str] = {}
+        try:
+            saved_hashes = self.get_data("_pthdtv_cookie_hashes")
+            if isinstance(saved_hashes, dict):
+                self._cookie_hashes = {str(k): str(v) for k, v in saved_hashes.items()}
+        except Exception:
+            pass
+        self._is_clone_instance = bool(getattr(self, "is_clone", False))
         self._last_status: Dict[str, str] = {"tv": "未运行", "movie": "未运行"}
 
     # ---- 生命周期与配置 ----
@@ -1137,7 +1209,12 @@ class PthdtvSource(_PluginBase):
         """加载插件配置并重置缓存与连接状态，按需挂载/卸载站点管理模式钩子。"""
         cfg = dict(config or {})
         self._enabled = bool(cfg.get("enabled"))
+        self._is_clone_instance = bool(getattr(self, "is_clone", False))
         self._site_mode = bool(cfg.get("site_mode", True))
+        if self._is_clone_instance and self._site_mode:
+            # 分身与本体共用固定 parser 键、两条站点行与模块级域名钩子：分身强制走插件源模式，避免互摘钩子
+            logger.warning("PthdtvSource 插件分身不支持「显示在站点管理」模式，已按插件全局源模式运行")
+            self._site_mode = False
         self._cookie_tv = str(cfg.get("cookie_tv") or "").strip()
         self._cookie_movie = str(cfg.get("cookie_movie") or "").strip()
         self._tv_base = (str(cfg.get("tv_base") or "").strip() or SITES["tv"]["default_base"]).rstrip("/")
@@ -1153,12 +1230,13 @@ class PthdtvSource(_PluginBase):
         except (TypeError, ValueError):
             self._cache_minutes = 20
         raw_tr = cfg.get("extra_trackers")
+        user_trackers: List[str] = []
         if isinstance(raw_tr, str):
-            self._extra_trackers = [x.strip() for x in re.split(r"[\r\n,]+", raw_tr) if x.strip()]
+            user_trackers = [x.strip() for x in re.split(r"[\r\n,]+", raw_tr) if x.strip()]
         elif isinstance(raw_tr, (list, tuple)):
-            self._extra_trackers = [str(x).strip() for x in raw_tr if str(x).strip()]
-        else:
-            self._extra_trackers = list(DEFAULT_TRACKERS)
+            user_trackers = [str(x).strip() for x in raw_tr if str(x).strip()]
+        # 「附加」语义：用户填写的 tracker 追加在默认列表之后；缺省或清空仍保留默认 19 条
+        self._extra_trackers = _collect_unique_trackers(list(DEFAULT_TRACKERS) + user_trackers)
         self._reset_caches_and_sessions()
         self._last_status = {
             "tv": "已启用，待搜索验证" if (self._enabled and self._cookie_tv) else ("已启用（未填 Cookie）" if self._enabled else "未启用"),
@@ -1169,6 +1247,9 @@ class PthdtvSource(_PluginBase):
     def _refresh_hooks_and_sites(self) -> None:
         """根据 enabled/site_mode 同步宿主钩子与 MP 站点表；异常只记日志不影响插件主流程。"""
         global _ACTIVE_PLUGIN, _EXTRA_DOMAIN_HOSTS
+        if getattr(self, "_is_clone_instance", False):
+            # 分身不注册/不摘除全局钩子，也不读写共享站点行
+            return
         try:
             if self._enabled and self._site_mode:
                 _ACTIVE_PLUGIN = self
@@ -1269,7 +1350,12 @@ class PthdtvSource(_PluginBase):
                 options["save_path"] = new_save
 
     def stop_service(self) -> None:
-        """宿主停用/卸载/关闭前调用：只清理会话与搜索缓存，绝不在关闭流程里改 DB（避免重启后丢失用户勾选）。"""
+        """
+        宿主停用/卸载/重载/关闭前调用：清理会话与搜索缓存并释放当前实例引用，绝不在关闭流程里改 DB
+        （避免重启后丢失用户勾选）。不摘 SPIDER_PARSER_CLASSES 注册：停用路径下两条站点行仍为 active，
+        保留 PthdtvSpider 注册可让宿主查表命中它并由 _ACTIVE_PLUGIN 为空返回明确错误，而不是落到通用
+        SiteSpider 去抓论坛页面；真正摘钩子由 enabled=False/关闭站点模式触发的 _teardown_site_mode 负责。
+        """
         global _ACTIVE_PLUGIN
         self._reset_caches_and_sessions()
         if _ACTIVE_PLUGIN is self:
@@ -1279,6 +1365,13 @@ class PthdtvSource(_PluginBase):
         """把由插件停用的 domain_key 集合持久化到插件 KV，使 MP 重启后仍能精确恢复。"""
         try:
             self.save_data("_pthdtv_deactivated", sorted(self._deactivated_by_us))
+        except Exception:
+            pass
+
+    def _save_cookie_hashes(self) -> None:
+        """持久化插件配置 Cookie 的摘要（仅 MD5，不存原文），供下次同步判断是否变更。"""
+        try:
+            self.save_data("_pthdtv_cookie_hashes", dict(self._cookie_hashes))
         except Exception:
             pass
 
@@ -1325,6 +1418,10 @@ class PthdtvSource(_PluginBase):
         _install_domain_hook(indexer_module.IndexerModule)
         indexer_module.SPIDER_PARSER_CLASSES[SPIDER_PARSER_NAME] = PthdtvSpider
         indexer_module._SPECIALIZED_SEARCH_ARGUMENTS[SPIDER_PARSER_NAME] = ("keyword", "mtype", "page")
+        try:
+            indexer_module._pthdtv_spider_owner = self  # 记录当前注册者，避免旧实例/分身误摘共享注册
+        except Exception:
+            pass
 
         helper = SitesHelper()
         op = SiteOper()
@@ -1339,14 +1436,32 @@ class PthdtvSource(_PluginBase):
         返回 (各站 DB id, 本次新建行的 id 列表)。
         已存在的行只同步 cookie/url/domain，绝不覆盖用户在站点管理里的 is_active、pri、ua；
         例外是上次由插件自身停用（而非用户手动取消）的行，在重新启用时自动恢复勾选。
+        站点域名变更时按站点名复用旧行并更新 domain/url（不再新建第二条），历史同名残留行会被停用。
         """
         site_ids: Dict[str, Optional[int]] = {"tv": None, "movie": None}
         created_ids: List[int] = []
+        rows = list(op.list() or [])
+        current_dks = set()
         for sk, dk, base_url in self._known_domain_keys():
+            current_dks.add(dk)
             url = base_url + "/"
-            cookie = self._site_cfg(sk)[1]
+            plugin_cookie = self._site_cfg(sk)[1]
             helper.add_indexer(domain=dk, indexer=build_indexer_config(sk, base_url))
             row = op.get_by_domain(dk)
+            if row is None:
+                # 域名变了：按站点名找原行复用，避免每次改域名都新增第二条同名站点。
+                # 历史库可能有同名重复行：优先 active 行、排除已被插件停用的残留行，再取 id 最大者，
+                # 避免选中旧的残留行（其 Cookie/下载器可能早已过期）而把真正在用的行误停用。
+                name_rows = [r for r in rows if str(getattr(r, "name", "") or "") == SITES[sk]["label"]]
+                if name_rows:
+                    active_rows = [r for r in name_rows if getattr(r, "is_active", False)]
+                    pool = [
+                        r for r in (active_rows or name_rows)
+                        if str(getattr(r, "domain", "") or "") not in self._deactivated_by_us
+                    ]
+                    if not pool:
+                        pool = active_rows or name_rows
+                    row = max(pool, key=lambda r: int(getattr(r, "id", 0) or 0))
             if row is None:
                 ok, msg = op.add(
                     name=SITES[sk]["label"],
@@ -1355,7 +1470,7 @@ class PthdtvSource(_PluginBase):
                     pri=int(SITES[sk]["site_order"]),
                     is_active=bool(create_active),
                     public=0,
-                    cookie=cookie,
+                    cookie=plugin_cookie,
                     ua=UA,
                     proxy=0,
                     render=0,
@@ -1371,21 +1486,38 @@ class PthdtvSource(_PluginBase):
                 elif row is not None and getattr(row, "id", None):
                     created_ids.append(int(row.id))
             else:
+                old_domain = str(getattr(row, "domain", "") or "")
                 patch: Dict[str, Any] = {}
-                for col, val in (("cookie", cookie), ("url", url), ("domain", dk)):
-                    if val and getattr(row, col, None) != val:
-                        patch[col] = val
+                if old_domain != dk:
+                    patch["domain"] = dk
+                if url and getattr(row, "url", None) != url:
+                    patch["url"] = url
+                # 插件配置 Cookie 变更（或行内尚无 Cookie）时同步到行；用户只在站点管理手改的行 Cookie 保留
+                row_cookie = str(getattr(row, "cookie", "") or "").strip()
+                if plugin_cookie and (not row_cookie or _cookie_digest(plugin_cookie) != self._cookie_hashes.get(sk)):
+                    patch["cookie"] = plugin_cookie
                 # 只在原下载器为空时补默认 bt，不覆盖用户在站点管理里的显式选择
                 if not str(getattr(row, "downloader", None) or "").strip():
                     patch["downloader"] = BT_DOWNLOADER
-                if dk in self._deactivated_by_us:
+                if dk in self._deactivated_by_us or (old_domain and old_domain in self._deactivated_by_us):
+                    self._deactivated_by_us.discard(old_domain)
                     self._deactivated_by_us.discard(dk)
                     if not getattr(row, "is_active", False):
                         patch["is_active"] = True
                 if patch:
                     row = op.update(row.id, patch) or row
+            if plugin_cookie:
+                self._cookie_hashes[sk] = _cookie_digest(plugin_cookie)
             site_ids[sk] = int(row.id) if row is not None and getattr(row, "id", None) else None
+        # 清理历史残留：同名但不在当前域名集合里的行（旧域名/旧版本重复创建）停用，避免一条资源被重复搜到
+        for r in list(op.list() or []):
+            rname = str(getattr(r, "name", "") or "")
+            rdomain = str(getattr(r, "domain", "") or "")
+            if rname in SITE_LABELS and rdomain not in current_dks and getattr(r, "is_active", False):
+                op.update(r.id, {"is_active": False})
+                self._deactivated_by_us.add(rdomain)
         self._save_deactivated_set()
+        self._save_cookie_hashes()
         return site_ids, created_ids
 
     def _append_site_ids_to_default_config(self, new_ids: List[Optional[int]]) -> None:
@@ -1414,12 +1546,35 @@ class PthdtvSource(_PluginBase):
             except Exception as err:
                 logger.warning("更新系统默认站点配置 %s 失败：%s", key, err)
 
+    def _uninstall_site_hooks(self) -> None:
+        """摘除站点模式运行时钩子（不写 DB）；已被新实例或插件分身接管时不动共享注册。"""
+        if getattr(self, "_is_clone_instance", False):
+            return
+        if _ACTIVE_PLUGIN is not None and _ACTIVE_PLUGIN is not self:
+            return
+        try:
+            indexer_module, _, _ = self._site_mode_parts()
+        except Exception:
+            return
+        owner = getattr(indexer_module, "_pthdtv_spider_owner", None)
+        if owner is not None and owner is not self:
+            return
+        try:
+            indexer_module.SPIDER_PARSER_CLASSES.pop(SPIDER_PARSER_NAME, None)
+            indexer_module._SPECIALIZED_SEARCH_ARGUMENTS.pop(SPIDER_PARSER_NAME, None)
+            indexer_module._pthdtv_spider_owner = None
+        except Exception:
+            pass
+        _restore_domain_hook()
+
     def _teardown_site_mode(self) -> None:
         """
         停用插件或关闭站点模式时的清理：
         1) 把本插件对应的两条 DB 站点置为 is_active=False 并记入 _deactivated_by_us；
         2) 摘除 SPIDER_PARSER_CLASSES 注册并恢复原生 get_site_domain。
         """
+        if getattr(self, "_is_clone_instance", False):
+            return
         indexer_module = None
         try:
             indexer_module, SitesHelper, SiteOper = self._site_mode_parts()
@@ -1429,16 +1584,19 @@ class PthdtvSource(_PluginBase):
         if indexer_module is not None:
             try:
                 op = SiteOper()
-                # 停用前先按钩子域名解析，确保即使域名钩子已恢复也能定位到已知两站行
+                rows = list(op.list() or [])
+                # 按站点名 / 当前域名 key / 主机名三路匹配：域名改过的旧行也能停用
                 for sk in ("tv", "movie"):
                     candidates = {self._target_base_urls()[sk], SITES[sk]["default_base"]}
                     cand_hosts = {_extract_hostname(b) for b in candidates}
-                    rows = list(op.list() or [])
+                    cand_domains = {_resolve_site_domain_key(b) for b in candidates}
                     for row in rows:
                         row_domain = str(getattr(row, "domain", "") or "")
                         row_url = str(getattr(row, "url", "") or "")
+                        row_name = str(getattr(row, "name", "") or "")
                         if (
-                            row_domain in candidates
+                            row_name in SITE_LABELS
+                            or row_domain in cand_domains
                             or _extract_hostname(row_url) in cand_hosts
                         ) and getattr(row, "is_active", False):
                             op.update(row.id, {"is_active": False})
@@ -1446,15 +1604,38 @@ class PthdtvSource(_PluginBase):
             except Exception as err:
                 logger.debug("停用本插件站点行跳过：%s", err)
             self._save_deactivated_set()
-            indexer_module.SPIDER_PARSER_CLASSES.pop(SPIDER_PARSER_NAME, None)
-            indexer_module._SPECIALIZED_SEARCH_ARGUMENTS.pop(SPIDER_PARSER_NAME, None)
-        _restore_domain_hook()
+            self._uninstall_site_hooks()
+        else:
+            _restore_domain_hook()
 
     def _site_cfg(self, site_key: str) -> Tuple[str, str, str]:
-        """返回指定站的 (base_url, cookie, encoding)。"""
+        """返回指定站的 (base_url, cookie, encoding)；cookie 为插件配置值。"""
         if site_key == "tv":
             return self._tv_base, self._cookie_tv, SITES["tv"]["encoding"]
         return self._movie_base, self._cookie_movie, SITES["movie"]["encoding"]
+
+    def _site_row(self, site_key: str) -> Any:
+        """取站点管理里对应的 DB 行（未启用站点模式、分身或离线环境返回 None）。"""
+        if not self._site_mode or getattr(self, "_is_clone_instance", False):
+            return None
+        try:
+            _, _, SiteOper = self._site_mode_parts()
+            op = SiteOper()
+            sid = self._site_ids.get(site_key)
+            row = op.get(int(sid)) if sid else None
+            if row is None:
+                row = op.get_by_domain(_resolve_site_domain_key(self._site_cfg(site_key)[0]))
+            return row
+        except Exception:
+            return None
+
+    def _effective_cookie(self, site_key: str) -> str:
+        """当前生效 Cookie：站点管理行里手改的值优先（与 test_connection 一致），其次插件配置。"""
+        row = self._site_row(site_key)
+        row_cookie = str(getattr(row, "cookie", "") or "").strip() if row is not None else ""
+        if row_cookie:
+            return row_cookie
+        return self._site_cfg(site_key)[1]
 
     def _plugin_id(self) -> str:
         """当前运行实例 ID（兼容插件分身）。"""
@@ -1489,6 +1670,25 @@ class PthdtvSource(_PluginBase):
                 pass
         return f"http://127.0.0.1:{port}", api_token
 
+    def _api_prefix(self) -> str:
+        """宿主 API 版本前缀（通常 /api/v1），优先运行配置，失败回退默认值。"""
+        prefix = ""
+        try:
+            from app.sdk.config import settings as _settings  # type: ignore
+
+            prefix = str(getattr(_settings, "API_V1_STR", "") or "")
+        except Exception:
+            pass
+        if not prefix:
+            try:
+                from app.runtime.settings import get_runtime_setting  # type: ignore
+
+                prefix = str(get_runtime_setting("API_V1_STR") or "")
+            except Exception:
+                pass
+        normalized = prefix.strip().strip("/")
+        return "/" + normalized if normalized else "/api/v1"
+
     def _enclosure_secret(self) -> str:
         """enclosure 签名密钥：宿主 API_TOKEN 仅作 HMAC 密钥，不再拼进 URL。"""
         try:
@@ -1520,7 +1720,7 @@ class PthdtvSource(_PluginBase):
         """按当前配置的 Cookie 串构建或复用该站的 requests.Session（Cookie 变更时自动重建）。"""
         import requests
 
-        _, cookie, _ = self._site_cfg(site_key)
+        cookie = self._effective_cookie(site_key)
         sess = self._sessions.get(site_key)
         sig = hashlib.md5(cookie.encode("utf-8", "ignore")).hexdigest()
         if sess is not None and getattr(sess, "_pthdtv_cookie_sig", None) == sig:
@@ -1550,11 +1750,27 @@ class PthdtvSource(_PluginBase):
         self._sessions[site_key] = sess
         return sess
 
-    def _http_get(self, site_key: str, url: str, referer: Optional[str] = None) -> Tuple[int, str, bytes]:
+    def _http_get(
+        self,
+        site_key: str,
+        url: str,
+        referer: Optional[str] = None,
+        max_bytes: int = 0,
+        same_origin: Optional[Tuple[str, str, int]] = None,
+    ) -> Tuple[int, str, bytes]:
         """
         向目标论坛发起 GET 请求并返回 (status_code, final_url, raw_bytes)。
         独立方法便于离线单测直接替换；禁用环境代理避免论坛流量被意外转发；默认校验 TLS 证书。
+        对 429/5xx 与网络错误（含流式读取响应体时的传输异常）最多尝试 3 次（间隔 >=1s，遵守 Retry-After 但封顶 5s）。
+        max_bytes>0 时流式读取，仅接受 bencode 字典开头且不超限的种子附件。
+        same_origin 不为 None（附件下载）时：禁用自动重定向，手动逐跳校验 scheme+hostname+端口与给定
+        origin 一致；站外跳转不发请求，直接返回该 3xx 状态与站外目标地址，由调用方丢弃。
         """
+        import requests
+
+        if same_origin is not None and _url_origin(url) != same_origin:
+            return 0, url, b""
+
         sess = self._get_session(site_key)
         headers = {}
         if referer:
@@ -1562,21 +1778,145 @@ class PthdtvSource(_PluginBase):
 
         lock = self._rate_locks[site_key]
         verify_tls = not self._insecure_tls.get(site_key, False)
-        with lock:
-            wait = 1.0 - (time.monotonic() - self._last_req_ts[site_key])
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                with requests_temp_no_proxy(sess):
-                    resp = sess.get(url, headers=headers, timeout=20, allow_redirects=True, verify=verify_tls)
-            finally:
-                self._last_req_ts[site_key] = time.monotonic()
-
         try:
-            resp.close()
+            retryable_errors: Tuple[type, ...] = (requests.exceptions.RequestException, OSError, TimeoutError)
+        except AttributeError:
+            retryable_errors = (OSError, TimeoutError)
+        redirect_statuses = (301, 302, 303, 307, 308)
+        attempts = 3
+        last_status = 0
+        last_url = url
+        last_raw = b""
+        last_err: Optional[Exception] = None
+        for attempt in range(attempts):
+            resp = None
+            offsite_status = 0
+            offsite_target = ""
+            with lock:
+                wait = 1.0 - (time.monotonic() - self._last_req_ts[site_key])
+                if wait > 0:
+                    time.sleep(wait)
+                try:
+                    with requests_temp_no_proxy(sess):
+                        if same_origin is None:
+                            resp = sess.get(
+                                url,
+                                headers=headers,
+                                timeout=(5, 20),
+                                allow_redirects=True,
+                                verify=verify_tls,
+                                stream=bool(max_bytes),
+                            )
+                        else:
+                            cur = url
+                            for _hop in range(5):
+                                resp = sess.get(
+                                    cur,
+                                    headers=headers,
+                                    timeout=(5, 20),
+                                    allow_redirects=False,
+                                    verify=verify_tls,
+                                    stream=bool(max_bytes),
+                                )
+                                code = int(getattr(resp, "status_code", 0) or 0)
+                                loc = ""
+                                if code in redirect_statuses:
+                                    hdrs = getattr(resp, "headers", None) or {}
+                                    loc = str(hdrs.get("Location") or hdrs.get("location") or "").strip()
+                                if not loc:
+                                    break
+                                nxt = urljoin(cur, loc)
+                                if _url_origin(nxt) != same_origin:
+                                    offsite_status = code
+                                    offsite_target = nxt
+                                    break
+                                try:
+                                    resp.close()
+                                except Exception:
+                                    pass
+                                resp = None
+                                cur = nxt
+                            else:
+                                # 同源重定向超过 5 跳：放弃本次响应并走重试/失败分支
+                                resp = None
+                except retryable_errors as err:
+                    last_err = err
+                    resp = None
+                finally:
+                    self._last_req_ts[site_key] = time.monotonic()
+            if offsite_status and offsite_target:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                return offsite_status, offsite_target, b""
+            if resp is None:
+                if attempt + 1 < attempts:
+                    time.sleep(min(5.0, 1.0 + attempt))
+                    continue
+                raise last_err if last_err is not None else RuntimeError("request failed")
+            try:
+                last_status = int(resp.status_code)
+                last_url = str(resp.url)
+                try:
+                    last_raw = self._read_bounded(resp, max_bytes) if max_bytes else (resp.content or b"")
+                    retry_delay = self._retry_delay(resp, attempt) if last_status in HTTP_RETRY_STATUSES else 0.0
+                except retryable_errors as err:
+                    last_err = err
+                    if attempt + 1 < attempts:
+                        time.sleep(min(5.0, 1.0 + attempt))
+                        continue
+                    raise
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if last_status not in HTTP_RETRY_STATUSES:
+                return last_status, last_url, last_raw
+            if attempt + 1 < attempts and retry_delay > 0:
+                time.sleep(retry_delay)
+        return last_status, last_url, last_raw
+
+    @staticmethod
+    def _retry_delay(resp: Any, attempt: int) -> float:
+        """计算重试等待秒数：优先 Retry-After（封顶 5 秒），否则 1+attempt 秒。"""
+        delay = 1.0 + max(0, int(attempt))
+        try:
+            ra = str((getattr(resp, "headers", None) or {}).get("Retry-After") or "").strip()
+            if ra:
+                parsed = float(ra)
+                if parsed >= 0:
+                    delay = parsed
         except Exception:
             pass
-        return int(resp.status_code), str(resp.url), resp.content or b""
+        return min(5.0, delay)
+
+    @staticmethod
+    def _read_bounded(resp: Any, max_bytes: int) -> bytes:
+        """
+        流式读取种子附件：首字节必须是 d（bencode 字典），超过 max_bytes 即中止并返回空字节。
+        传输层异常（连接重置/读超时等）向上抛出，交给 _http_get 的重试循环；其它异常按无效内容返回空字节。
+        """
+        if max_bytes <= 0:
+            return resp.content or b""
+        buf = bytearray()
+        try:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if not buf:
+                    if chunk[:1] != b"d":
+                        return b""
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    return b""
+        except Exception as err:
+            if _is_retryable_error(err):
+                raise
+            return b""
+        return bytes(buf)
 
 
     @staticmethod
@@ -1630,8 +1970,8 @@ class PthdtvSource(_PluginBase):
         else:
             site_keys = ["tv", "movie"]
 
-        # 只查配置了 Cookie 的站点
-        site_keys = [k for k in site_keys if self._site_cfg(k)[1]]
+        # 只查有生效 Cookie 的站点（站点管理行手改值优先于插件配置）
+        site_keys = [k for k in site_keys if self._effective_cookie(k)]
         if not site_keys:
             return []
 
@@ -1665,11 +2005,27 @@ class PthdtvSource(_PluginBase):
         return [self._to_torrent_info(d) for d in dedup]
 
     async def async_search_torrents(self, **kwargs: Any) -> List[Any]:
-        """异步搜索入口：与同步共用逻辑（宿主调度器会自动把同步函数放入线程池）。"""
-        return self.search_torrents(**kwargs)
+        """异步搜索入口：把同步搜索放入线程池执行，避免阻塞宿主事件循环。"""
+        return await asyncio.to_thread(self.search_torrents, **kwargs)
+
+    def _raise_on_failed_page(self, site_key: str, status: int, final_url: str, text: str) -> None:
+        """校验搜索响应：登录跳转或 HTTP 非 200 时记录状态并抛 SiteSearchError（不写缓存/分页元数据）。"""
+        label = SITES[site_key]["label"]
+        if self._is_login_redirect(final_url, text):
+            self._last_status[site_key] = "Cookie 失效或未登录（被跳转登录/注册页）"
+            logger.warning("%s 搜索被重定向到登录页，请更新 Cookie", label)
+            raise SiteSearchError("Cookie 失效或未登录（被跳转登录/注册页）")
+        if status != 200:
+            self._last_status[site_key] = f"搜索请求失败 HTTP {status}"
+            logger.warning("%s 搜索请求失败 HTTP %s", label, status)
+            raise SiteSearchError(f"搜索请求失败 HTTP {status}")
 
     def _search_one_site(self, site_key: str, keyword: str, page_num: int) -> List[Dict[str, Any]]:
-        """搜索单个站点（page_num 为 Discuz 1 起始页码），带结果缓存、分页元数据与 Cookie 失效检测。"""
+        """搜索单个站点（page_num 为 Discuz 1 起始页码），带结果缓存、分页元数据与 Cookie 失效检测。
+
+        失败时抛 SiteSearchError（由调用方记 warning 并跳过），不写缓存与分页元数据，
+        避免把失败页缓存成空结果或误标「无下一页」导致翻页提前终止。
+        """
         cache_key = (site_key, keyword.casefold(), page_num)
         meta_key = cache_key
         now = time.monotonic()
@@ -1688,11 +2044,7 @@ class PthdtvSource(_PluginBase):
             url = search_first_url(base_url, keyword, encoding)
             status, final_url, raw = self._http_get(site_key, url)
             text = self._decode_bytes(raw, encoding)
-            if self._is_login_redirect(final_url, text):
-                self._last_status[site_key] = "Cookie 失效或未登录（被跳转登录/注册页）"
-                logger.warning("%s 搜索被重定向到登录页，请更新插件里的 Cookie", SITES[site_key]["label"])
-                self._set_page_meta(meta_key, 0, False)
-                return []
+            self._raise_on_failed_page(site_key, status, final_url, text)
             searchid = extract_searchid(final_url) or extract_searchid(url)
             raw_count, has_more = parse_page_meta(text, page_num, page_size)
             if not searchid:
@@ -1706,10 +2058,14 @@ class PthdtvSource(_PluginBase):
             self._last_status[site_key] = f"正常，本页 {len(items)} 条（原始 {raw_count} 条，{'有' if has_more else '无'}下一页）"
             return [dict(x) for x in self._apply_vip_filter(items)]
 
-        # 请求第 2+ 页：需要同关键词第 1 页的 searchid
+        # 请求第 2+ 页：需要同关键词第 1 页的 searchid（过期缓存视为不存在，先刷新第 1 页）
         first_key = (site_key, keyword.casefold(), 1)
         with self._cache_lock:
             first_cached = self._search_cache.get(first_key)
+            if first_cached and first_cached[0] <= now:
+                self._search_cache.pop(first_key, None)
+                self._page_meta.pop(first_key, None)
+                first_cached = None
         if first_cached and first_cached[2]:
             searchid = first_cached[2]
         else:
@@ -1724,13 +2080,11 @@ class PthdtvSource(_PluginBase):
                 url = search_first_url(base_url, keyword, encoding) + f"&page={page_num}"
                 status, final_url, raw = self._http_get(site_key, url)
                 text = self._decode_bytes(raw, encoding)
-                if self._is_login_redirect(final_url, text):
-                    self._last_status[site_key] = "Cookie 失效或未登录"
-                    self._set_page_meta(meta_key, 0, False)
-                    return []
+                self._raise_on_failed_page(site_key, status, final_url, text)
                 raw_count, has_more = parse_page_meta(text, page_num, page_size)
                 items = parse_search_list(text, site_key, base_url)
                 self._store_cache(cache_key, items, None, meta=(raw_count, has_more))
+                self._last_status[site_key] = f"正常，第 {page_num} 页 {len(items)} 条（原始 {raw_count} 条）"
                 return [dict(x) for x in self._apply_vip_filter(items)]
             self._set_page_meta(meta_key, 0, False)
             return []
@@ -1738,13 +2092,11 @@ class PthdtvSource(_PluginBase):
         url = search_page_url(base_url, searchid, page_num)
         status, final_url, raw = self._http_get(site_key, url)
         text = self._decode_bytes(raw, encoding)
-        if self._is_login_redirect(final_url, text):
-            self._last_status[site_key] = "Cookie 失效或未登录"
-            self._set_page_meta(meta_key, 0, False)
-            return []
+        self._raise_on_failed_page(site_key, status, final_url, text)
         raw_count, has_more = parse_page_meta(text, page_num, page_size)
         items = parse_search_list(text, site_key, base_url)
         self._store_cache(cache_key, items, searchid, meta=(raw_count, has_more))
+        self._last_status[site_key] = f"正常，第 {page_num} 页 {len(items)} 条（原始 {raw_count} 条，{'有' if has_more else '无'}下一页）"
         return [dict(x) for x in self._apply_vip_filter(items)]
 
     def _apply_vip_filter(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1755,6 +2107,15 @@ class PthdtvSource(_PluginBase):
     def _set_page_meta(self, meta_key: Tuple[str, str, int], raw_count: int, has_more: bool) -> None:
         with self._cache_lock:
             self._page_meta[meta_key] = (int(raw_count), bool(has_more))
+            if len(self._page_meta) > 300:
+                # 先清掉没有对应搜索缓存的孤立元数据，再按插入顺序裁到 300 条
+                for k in [k for k in self._page_meta if k not in self._search_cache and k != meta_key]:
+                    self._page_meta.pop(k, None)
+                if len(self._page_meta) > 300:
+                    # 超限裁剪时同步删除成对的搜索缓存，保持「meta ⊆ cache」不变量，避免缓存命中却丢分页信息
+                    for k in list(self._page_meta.keys())[: len(self._page_meta) - 300]:
+                        self._page_meta.pop(k, None)
+                        self._search_cache.pop(k, None)
 
     def _get_page_meta(self, site_key: str, keyword: str, page_num: int, filtered_count: int) -> Tuple[int, bool]:
         """读取某次搜索缓存对应的过滤前条数与 has_more；无记录时保守退回按过滤后条数判断。"""
@@ -1788,6 +2149,8 @@ class PthdtvSource(_PluginBase):
             self._search_cache[cache_key] = (expire, [dict(x) for x in items], searchid)
             if meta is not None:
                 self._page_meta[cache_key] = (int(meta[0]), bool(meta[1]))
+            for k in [k for k in self._page_meta if k not in self._search_cache]:
+                self._page_meta.pop(k, None)
 
     @staticmethod
     def _is_login_redirect(final_url: str, text: str) -> bool:
@@ -1809,7 +2172,7 @@ class PthdtvSource(_PluginBase):
         sig = enclosure_signature(secret, site_key, str(tid), exp)
         nonce = uuid.uuid4().hex[:12]
         params = f"r={nonce}&exp={exp}&sig={sig}"
-        return f"{base}/api/v1/plugin/{self._plugin_id()}/torrent/{site_key}/{tid}?{params}"
+        return f"{base}{self._api_prefix()}/plugin/{self._plugin_id()}/torrent/{site_key}/{tid}?{params}"
 
     def _to_spider_result(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -1889,19 +2252,22 @@ class PthdtvSource(_PluginBase):
         访问控制：HMAC 签名（exp+sig，由 _build_enclosure 生成），兼容旧链接的 apikey 参数。
         """
         del r
-        if site_key not in SITES or not str(tid).isdigit():
+        tid_s = str(tid or "").strip()
+        if site_key not in SITES or not (tid_s.isascii() and tid_s.isdigit()) or len(tid_s) > 20:
             return Response(content=b"invalid site_key or tid", status_code=400, media_type="text/plain; charset=utf-8")
-        if not self._verify_enclosure_access(site_key, str(tid), exp, sig, apikey):
+        if not self._enabled:
+            return Response(content=b"plugin disabled", status_code=503, media_type="text/plain; charset=utf-8")
+        if not self._verify_enclosure_access(site_key, tid_s, exp, sig, apikey):
             return Response(content=b"invalid or expired signature", status_code=403, media_type="text/plain; charset=utf-8")
-        base_url, cookie, encoding = self._site_cfg(site_key)
-        if not cookie:
+        base_url, _, encoding = self._site_cfg(site_key)
+        if not self._effective_cookie(site_key):
             return Response(
                 content=f"插件未配置 {SITES[site_key]['label']} Cookie".encode("utf-8"),
                 status_code=503,
                 media_type="text/plain; charset=utf-8",
             )
 
-        thread_url = f"{base_url}/forum.php?mod=viewthread&tid={int(tid)}"
+        thread_url = f"{base_url}/forum.php?mod=viewthread&tid={int(tid_s)}"
         try:
             status, final_url, raw = self._http_get(site_key, thread_url)
             text = self._decode_bytes(raw, encoding)
@@ -1920,12 +2286,38 @@ class PthdtvSource(_PluginBase):
         except Exception as err:
             return Response(content=f"读取帖子页异常：{err}".encode("utf-8"), status_code=502, media_type="text/plain; charset=utf-8")
 
-        # 1) 优先下载 .torrent 附件（MP 可解析文件清单，便于订阅精确选集）
-        if self._prefer_torrent:
+        # 1) 优先下载 .torrent 附件（MP 可解析文件清单，便于订阅精确选集；
+        #    剧集站恒优先种子：MP v3.4 整季/多集订阅只认种子文件清单，磁力拿不到集数）
+        if self._prefer_torrent or site_key == "tv":
             att_urls = find_attachment_urls(text, base_url)
-            for att_url in att_urls[:6]:
+            # 非图片附件（无 nothumb=yes）优先，去重后最多探测 3 个，避免对图片附件白跑请求
+            seeds = [u for u in att_urls if "nothumb=yes" not in u.lower()]
+            cand_urls: List[str] = []
+            seen_att = set()
+            for u in seeds or att_urls:
+                dedup_key = re.sub(r"(?i)[?&]nothumb=yes", "", u)
+                if dedup_key in seen_att:
+                    continue
+                seen_att.add(dedup_key)
+                cand_urls.append(u)
+                if len(cand_urls) >= 3:
+                    break
+            base_origin = _url_origin(base_url)
+            if base_origin is None:
+                logger.debug("站点 base_url 非 http(s)，跳过附件下载：%s", str(base_url)[:120])
+                cand_urls = []
+            for att_url in cand_urls:
                 try:
-                    a_status, _, a_raw = self._http_get(site_key, att_url, referer=thread_url)
+                    a_status, a_final, a_raw = self._http_get(
+                        site_key,
+                        att_url,
+                        referer=thread_url,
+                        max_bytes=ATTACHMENT_MAX_BYTES,
+                        same_origin=base_origin,
+                    )
+                    if _url_origin(a_final) != base_origin:
+                        logger.debug("附件重定向到站外，跳过：%s", str(a_final)[:120])
+                        continue
                     if a_status == 200 and is_valid_torrent_bytes(a_raw):
                         try:
                             payload = inject_announce_list(a_raw, self._extra_trackers)
@@ -1967,7 +2359,7 @@ class PthdtvSource(_PluginBase):
                 continue
 
         return Response(
-            content=f"帖子 {tid} 未找到可用附件或磁力（可能已删帖或权限不足）".encode("utf-8"),
+            content=f"帖子 {tid_s} 未找到可用附件或磁力（可能已删帖或权限不足）".encode("utf-8"),
             status_code=502,
             media_type="text/plain; charset=utf-8",
         )
@@ -1982,12 +2374,12 @@ class PthdtvSource(_PluginBase):
             "sites": {
                 "tv": {
                     "base": self._tv_base,
-                    "has_cookie": bool(self._cookie_tv),
+                    "has_cookie": bool(self._effective_cookie("tv")),
                     "status": self._last_status.get("tv", ""),
                 },
                 "movie": {
                     "base": self._movie_base,
-                    "has_cookie": bool(self._cookie_movie),
+                    "has_cookie": bool(self._effective_cookie("movie")),
                     "status": self._last_status.get("movie", ""),
                 },
             },
@@ -2035,7 +2427,7 @@ class PthdtvSource(_PluginBase):
                                     "props": {
                                         "model": "prefer_torrent",
                                         "label": "优先返回 .torrent 文件",
-                                        "hint": "开启后可让 MP 解析文件清单精确选集并注入公共 Tracker；关闭则直接返回磁力",
+                                        "hint": "开启后可让 MP 解析文件清单精确选集并注入公共 Tracker；关闭时电影站返回磁力，剧集站仍优先返回 .torrent（MP v3.4 整季/多集订阅需种子文件清单）",
                                         "persistent-hint": True,
                                     },
                                 }],
@@ -2171,7 +2563,7 @@ class PthdtvSource(_PluginBase):
                                     "component": "VTextarea",
                                     "props": {
                                         "model": "extra_trackers",
-                                        "label": "附加公共 Tracker（每行一个，自动注入 .torrent 与磁力；已剔除失效与默认端口重复项）",
+                                        "label": "附加公共 Tracker（每行一个，追加在默认 19 条之后；清空仍用默认；已剔除失效与默认端口重复项）",
                                         "rows": 6,
                                         "auto-grow": True,
                                     },
@@ -2187,7 +2579,8 @@ class PthdtvSource(_PluginBase):
                             "text": (
                                 "说明：1) 搜索与下载种子在本站不扣积分；插件只读访问，不点内购、不退出登录。"
                                 "2) 「显示在站点管理」开启时：两站以「高清剧集网 / 高清电影网」出现在站点管理，默认启用并加入默认搜索/订阅站点列表；"
-                                "在站点管理里勾选或取消勾选即可精确控制搜索哪一站，Cookie 改动在保存本插件后自动同步（也可在站点管理直接改）。"
+                                "在站点管理里勾选或取消勾选即可精确控制搜索哪一站；Cookie 以站点管理行内值为准（站点管理里直接改立即生效），"
+                                "在本插件保存配置时若插件 Cookie 有变化才会同步覆盖站点行，未变化则保留站点行的手改值。"
                                 "3) 下载器分流：PT 站走 pt（8081），BT 站（含本插件两站及动漫花园、MiKan、Nyaa 等配置为 bt 的站点）走 bt（8079），"
                                 "交给 bt 的任务若未指定保存目录或落在 /downloads/qb1 会自动改到 /downloads/qb2（需配置对应下载器监控目录与容器挂载）；"
                                 "4) 域名经常变动，若搜索失败请先检查上方两个站点地址是否还能打开；"

@@ -309,6 +309,38 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(atts, ["https://10002.baidubaidu.win/forum.php?mod=attachment&aid=MjQ4MjQ3fDRlNjZjODBl%3D%3D"])
         self.assertEqual(m.find_torrent_info_aids(thtml), ["248247"])
 
+    def test_size_regex_ignores_4k_8k_and_guards_overflow(self):
+        self.assertEqual(m.parse_size_bytes("Movie 2026 2160p 4K"), 0)
+        self.assertEqual(m.parse_size_bytes("Movie 2026 8K"), 0)
+        self.assertEqual(m.parse_size_bytes("Sample 2.5KB"), round(2.5 * 1024))
+        self.assertEqual(m.parse_size_bytes("Overflow " + "9" * 400 + "GB"), 0)
+        items = m.parse_search_list(
+            '<li class="pbw" id="881"><h3 class="xs3"><a href="thread-881-1-1.html">测试片 2026 1080p 4K</a></h3>'
+            '<p><span>2026-1-2 03:04</span></p></li>',
+            "movie",
+            "https://10000.baidubaidu.win",
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["size"], 0)
+        self.assertTrue(items[0]["title"].endswith("4K"), "4K 不应被当作文件大小从标题剥离")
+        self.assertEqual(items[0]["tid"], "881")
+
+    def test_find_attachment_urls_rejects_offsite_and_userinfo(self):
+        html = (
+            '<a href="http://evil.example/forum.php?mod=attachment&amp;aid=1">x</a>'
+            '<a href="https://user:pw@10000.baidubaidu.win/forum.php?mod=attachment&amp;aid=2">y</a>'
+            '<a href="javascript:alert(1)//forum.php?mod=attachment&amp;aid=3">z</a>'
+            '<a href="https://10000.baidubaidu.win:8443/forum.php?mod=attachment&amp;aid=5">port</a>'
+            '<a href="http://10000.baidubaidu.win/forum.php?mod=attachment&amp;aid=6">downgrade</a>'
+            '<a href="https://10000.baidubaidu.win:443/forum.php?mod=attachment&amp;aid=7">default-port</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=4">ok</a>'
+        )
+        urls = m.find_attachment_urls(html, "https://10000.baidubaidu.win")
+        self.assertEqual(len(urls), 2, urls)
+        self.assertTrue(any("aid=4" in u for u in urls))
+        self.assertTrue(any("aid=7" in u for u in urls))
+        self.assertFalse(any("aid=5" in u or "aid=6" in u for u in urls))
+
 
 class TestPluginContract(unittest.TestCase):
     """宿主接口契约与端到端模拟（Mock 网络层）。"""
@@ -403,7 +435,7 @@ class TestPluginContract(unittest.TestCase):
         sample = _make_sample_torrent()
         att_html = '<a href="forum.php?mod=attachment&amp;aid=MjQ4MjQ3fDRl%3D%3D">种子</a>'
 
-        def fake_get(site_key, url, referer=None):
+        def fake_get(site_key, url, referer=None, max_bytes=0, **kwargs):
             if "mod=attachment" in url:
                 return 200, url, sample
             return 200, "https://10002.baidubaidu.win/forum.php?mod=viewthread&tid=247524", att_html.encode("utf-8")
@@ -424,7 +456,7 @@ class TestPluginContract(unittest.TestCase):
         })
         ti_html = 'magnet:?xt=urn:btih:27ddb62f5d57aec5bc98ab5bb1f2acb30a80fb24&amp;dn=hello&amp;xl=123'
 
-        def fake_get_magnet(site_key, url, referer=None):
+        def fake_get_magnet(site_key, url, referer=None, max_bytes=0, **kwargs):
             if "torrent_info" in url:
                 return 200, url, ti_html.encode("utf-8")
             return 200, url, '<a href="plugin.php?id=torrent_info:info&amp;aid=248247">ti</a>'.encode("utf-8")
@@ -525,6 +557,429 @@ class TestPluginContract(unittest.TestCase):
             self.assertFalse(defaults["tv_insecure_tls"])
             self.assertFalse(defaults["movie_insecure_tls"])
 
+    def test_http_get_retries_retryable_status_and_network_error(self):
+        p = self._plugin()
+        calls = []
+        sleeps = []
+        responses = [503, 200]
+
+        class _Resp:
+            def __init__(self, status):
+                self.status_code = status
+                self.url = "https://example.test/search.php"
+                self.content = b"<html></html>"
+                self.headers = {"Retry-After": "2"}
+
+            def close(self):
+                pass
+
+        class _Sess:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                calls.append(kwargs)
+                return _Resp(responses[min(len(calls) - 1, len(responses) - 1)])
+
+            def close(self):
+                pass
+
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_Sess)}), \
+             patch.object(m.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            status, _, raw = p._http_get("tv", "https://example.test/search.php")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(raw, b"<html></html>")
+        self.assertIn(2.0, sleeps, "应遵守 Retry-After")
+
+        calls.clear()
+        sleeps.clear()
+        net_fail = {"n": 0}
+
+        class _SessErr(_Sess):
+            def get(self, url, **kwargs):
+                net_fail["n"] += 1
+                if net_fail["n"] == 1:
+                    raise OSError("connection reset")
+                return _Resp(200)
+
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_SessErr)}), \
+             patch.object(m.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            status2, _, _ = p._http_get("tv", "https://example.test/search.php")
+        self.assertEqual(status2, 200)
+        self.assertEqual(net_fail["n"], 2)
+        self.assertGreaterEqual(len(sleeps), 1)
+
+    def test_read_bounded_requires_bencode_and_caps_size(self):
+        class _Resp:
+            def __init__(self, chunks):
+                self._chunks = chunks
+
+            def iter_content(self, chunk_size=65536):
+                for c in self._chunks:
+                    yield c
+
+        rb = m.PthdtvSource._read_bounded
+        self.assertEqual(rb(_Resp([b"d4:info"]), 1024), b"d4:info")
+        self.assertEqual(rb(_Resp([b"\xff\xd8img"]), 1024), b"")
+        self.assertEqual(rb(_Resp([b"d", b"x" * 100]), 16), b"")
+        self.assertEqual(rb(_Resp([b"d", b"abc"]), 16), b"dabc")
+
+        class _Boom:
+            def iter_content(self, chunk_size=65536):
+                raise OSError("connection reset while reading body")
+
+        with self.assertRaises(OSError, msg="流式读取的传输异常必须向上抛出，交给重试循环"):
+            rb(_Boom(), 1024)
+
+    def test_http_get_retries_stream_read_transport_error(self):
+        p = self._plugin()
+        calls = []
+
+        class _Resp:
+            def __init__(self, fail):
+                self.status_code = 200
+                self.url = "https://example.test/forum.php?mod=attachment&aid=1"
+                self.headers = {}
+                self.content = b""
+                self._fail = fail
+
+            def iter_content(self, chunk_size=65536):
+                if self._fail:
+                    raise OSError("connection reset")
+                yield b"d4:info"
+
+            def close(self):
+                pass
+
+        class _Sess:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                calls.append(url)
+                return _Resp(fail=len(calls) == 1)
+
+            def close(self):
+                pass
+
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_Sess)}), \
+             patch.object(m.time, "sleep", side_effect=lambda s: None):
+            status, _, raw = p._http_get("tv", "https://example.test/forum.php?mod=attachment&aid=1", max_bytes=1024)
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"d4:info")
+        self.assertEqual(len(calls), 2, "响应体读取阶段的网络异常必须触发重试")
+
+    def test_http_get_same_origin_manual_redirects(self):
+        p = self._plugin()
+        base = m.SITES["tv"]["default_base"]
+        origin = m._url_origin(base)
+        self.assertIsNotNone(origin)
+        att_url = base + "/forum.php?mod=attachment&aid=1"
+
+        def make_resp(status, url, headers=None, content=b""):
+            class _Resp:
+                def __init__(self):
+                    self.status_code = status
+                    self.url = url
+                    self.headers = headers or {}
+                    self.content = content
+
+                def iter_content(self, chunk_size=65536):
+                    yield content
+
+                def close(self):
+                    pass
+
+            return _Resp()
+
+        # 1) 站外重定向：只发初始请求，绝不请求 Location 目标
+        calls = []
+
+        class _SessOffsite:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                calls.append((url, kwargs.get("allow_redirects")))
+                return make_resp(302, url, {"Location": "https://evil.example/steal.torrent"})
+
+            def close(self):
+                pass
+
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_SessOffsite)}):
+            status, final_url, raw = p._http_get("tv", att_url, max_bytes=1024, same_origin=origin)
+        self.assertEqual(status, 302)
+        self.assertEqual(final_url, "https://evil.example/steal.torrent")
+        self.assertEqual(raw, b"")
+        self.assertEqual(len(calls), 1, "站外跳转不得发起第二次请求")
+        self.assertEqual(calls[0][0], att_url)
+        self.assertIs(calls[0][1], False, "附件请求必须禁用 requests 自动重定向")
+
+        # 2) 同源重定向：手动跟随到最终响应
+        calls.clear()
+        redirect_target = base + "/dl/real.torrent"
+
+        class _SessSameOrigin:
+            def __init__(self):
+                self.headers = {}
+                self.cookies = types.SimpleNamespace(set=lambda *a, **k: None)
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                calls.append((url, kwargs.get("allow_redirects")))
+                if url == att_url:
+                    return make_resp(302, url, {"Location": "/dl/real.torrent"})
+                return make_resp(200, url, content=b"d4:info")
+
+            def close(self):
+                pass
+
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_SessSameOrigin)}):
+            status2, final2, raw2 = p._http_get("tv", att_url, max_bytes=1024, same_origin=origin)
+        self.assertEqual(status2, 200)
+        self.assertEqual(final2, redirect_target)
+        self.assertEqual(raw2, b"d4:info")
+        self.assertEqual([u for u, _ in calls], [att_url, redirect_target])
+
+        # 3) 初始 URL 本身不同源：直接返回，不发起任何请求
+        calls.clear()
+        p._sessions = {}
+        with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_SessSameOrigin)}):
+            status3, final3, raw3 = p._http_get(
+                "tv", "https://evil.example/forum.php?mod=attachment&aid=1", max_bytes=1024, same_origin=origin
+            )
+        self.assertEqual((status3, raw3), (0, b""))
+        self.assertIn("evil.example", final3)
+        self.assertEqual(calls, [])
+
+    def test_api_torrent_disabled_and_tid_validation(self):
+        p = self._plugin()
+        with patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")), \
+             patch.object(p, "_http_get", side_effect=AssertionError("非法参数不应发起请求")):
+            self.assertEqual(p.api_torrent("tv", "１２３４", **_signed_api_args(p, "tv", "１２３４")).status_code, 400)
+            self.assertEqual(p.api_torrent("tv", "247524a").status_code, 400)
+            self.assertEqual(p.api_torrent("tv", "").status_code, 400)
+            self.assertEqual(p.api_torrent("tv", "9" * 21).status_code, 400)
+            p._enabled = False
+            self.assertEqual(p.api_torrent("tv", "247524", **_signed_api_args(p, "tv", "247524")).status_code, 503)
+
+    def test_tv_always_prefers_torrent_even_when_prefer_torrent_off(self):
+        sample = _make_sample_torrent()
+        thread = (
+            '<a href="forum.php?mod=attachment&amp;aid=tor99">种子</a>'
+            '<a href="plugin.php?id=torrent_info:info&amp;aid=248247">详情</a>'
+        )
+        magnet_html = "magnet:?xt=urn:btih:27ddb62f5d57aec5bc98ab5bb1f2acb30a80fb24&dn=hello"
+
+        def run(site_key, prefer):
+            p = m.PthdtvSource()
+            p.init_plugin({
+                "enabled": True, "site_mode": False, "prefer_torrent": prefer,
+                "cookie_tv": "a=b", "cookie_movie": "c=d",
+            })
+            requested = []
+
+            def fake_get(sk, url, referer=None, max_bytes=0, **kwargs):
+                requested.append(url)
+                if "mod=attachment" in url:
+                    return 200, url, sample
+                if "torrent_info" in url:
+                    return 200, url, magnet_html.encode("utf-8")
+                return 200, url, thread.encode("utf-8")
+
+            with patch.object(p, "_http_get", side_effect=fake_get), \
+                 patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+                resp = p.api_torrent(site_key, "79129", **_signed_api_args(p, site_key, "79129"))
+            return resp, requested
+
+        resp_tv, req_tv = run("tv", False)
+        self.assertEqual(resp_tv.status_code, 200)
+        self.assertEqual(resp_tv.media_type, "application/x-bittorrent")
+        self.assertFalse(any("torrent_info" in u for u in req_tv))
+
+        resp_mv, req_mv = run("movie", False)
+        self.assertEqual(resp_mv.status_code, 200)
+        self.assertTrue(resp_mv.body.startswith(b"magnet:"))
+        self.assertFalse(any("mod=attachment" in u for u in req_mv))
+
+    def test_api_torrent_skips_offsite_attachment_redirect(self):
+        p = self._plugin()
+        sample = _make_sample_torrent()
+        thread = '<a href="forum.php?mod=attachment&amp;aid=tor1">种子</a>'
+        att_kwargs = []
+        base_origin = m._url_origin(p._site_cfg("movie")[0])
+
+        def fake_get(site_key, url, referer=None, max_bytes=0, **kwargs):
+            if "viewthread" in url:
+                return 200, url, thread.encode("utf-8")
+            if "mod=attachment" in url:
+                att_kwargs.append(kwargs)
+                return 200, "https://evil.example/steal.torrent", sample
+            return 200, url, b""
+
+        with patch.object(p, "_http_get", side_effect=fake_get), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp = p.api_torrent("movie", "79129", **_signed_api_args(p, "movie", "79129"))
+        self.assertEqual(resp.status_code, 502, "附件跳到站外必须被丢弃")
+        self.assertEqual(len(att_kwargs), 1)
+        self.assertEqual(att_kwargs[0].get("same_origin"), base_origin, "附件下载必须把站点 origin 传给 _http_get 做逐跳校验")
+        # 同主机不同端口的 final_url 同样必须被丢弃
+        def fake_get_port(site_key, url, referer=None, max_bytes=0, **kwargs):
+            if "viewthread" in url:
+                return 200, url, thread.encode("utf-8")
+            if "mod=attachment" in url:
+                h, _, rest = p._site_cfg("movie")[0].partition("://")
+                return 200, f"{h}://{rest}:8443/steal.torrent", sample
+            return 200, url, b""
+
+        with patch.object(p, "_http_get", side_effect=fake_get_port), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp2 = p.api_torrent("movie", "79129", **_signed_api_args(p, "movie", "79129"))
+        self.assertEqual(resp2.status_code, 502, "同主机不同端口的附件地址也必须被丢弃")
+
+    def test_api_prefix_default_and_custom(self):
+        p = self._plugin()
+        self.assertEqual(p._api_prefix(), "/api/v1")
+        app_pkg = types.ModuleType("app")
+        sdk_pkg = types.ModuleType("app.sdk")
+        cfg_mod = types.ModuleType("app.sdk.config")
+        cfg_mod.settings = types.SimpleNamespace(API_V1_STR="api/v2/")
+        app_pkg.sdk = sdk_pkg
+        sdk_pkg.config = cfg_mod
+        with patch.dict(sys.modules, {"app": app_pkg, "app.sdk": sdk_pkg, "app.sdk.config": cfg_mod}), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            self.assertEqual(p._api_prefix(), "/api/v2")
+            url = p._build_enclosure("tv", "247524")
+        self.assertTrue(url.startswith("http://127.0.0.1:3001/api/v2/plugin/PthdtvSource/torrent/tv/247524?"), url)
+
+    def test_async_search_torrents_uses_to_thread(self):
+        p = self._plugin()
+        seen = []
+
+        async def fake_to_thread(fn, *args, **kwargs):
+            seen.append(fn)
+            return ["sentinel"]
+
+        with patch.object(m.asyncio, "to_thread", new=fake_to_thread):
+            res = asyncio.run(p.async_search_torrents(site={}, keyword="末日", page=0))
+        self.assertEqual(res, ["sentinel"])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0], p.search_torrents)
+
+    def test_extra_trackers_are_additive_to_defaults(self):
+        p = m.PthdtvSource()
+        p.init_plugin({"enabled": False, "site_mode": False, "extra_trackers": "https://my.tracker.example/announce"})
+        self.assertIn("https://my.tracker.example/announce", p._extra_trackers)
+        for t in m.DEFAULT_TRACKERS:
+            self.assertIn(t, p._extra_trackers)
+        self.assertEqual(len(p._extra_trackers), len(m.DEFAULT_TRACKERS) + 1)
+        p.init_plugin({"enabled": False, "site_mode": False, "extra_trackers": ""})
+        self.assertEqual(p._extra_trackers, list(m.DEFAULT_TRACKERS))
+        p.init_plugin({"enabled": False, "site_mode": False})
+        self.assertEqual(p._extra_trackers, list(m.DEFAULT_TRACKERS))
+
+    def test_spider_page_size_constant(self):
+        self.assertEqual(m.PthdtvSpider.get_search_page_size(), m.SPIDER_PAGE_SIZE)
+        self.assertEqual(m.SPIDER_PAGE_SIZE, 30)
+        self.assertEqual(m.PthdtvSpider.get_search_page_size(keyword="末日"), 30)
+
+    def test_search_http_error_does_not_cache_or_mark_exhausted(self):
+        p = self._plugin()
+        calls = []
+
+        def fake_http(site_key, url, referer=None):
+            calls.append(url)
+            return 503, url, b"<html>busy</html>"
+
+        with patch.object(p, "_http_get", side_effect=fake_http):
+            res = p.search_torrents(site={}, keyword="错误词", mtype="电视剧", page=0)
+        self.assertEqual(res, [])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("503", p._last_status["tv"])
+        self.assertEqual(p._search_cache, {}, "失败页不得写入搜索缓存")
+        self.assertEqual(p._page_meta, {}, "失败页不得写入分页元数据")
+        self.assertEqual(p._get_page_meta("tv", "错误词", 1, 0), (0, False))
+
+        base = p._site_cfg("tv")[0]
+
+        def fake_login(site_key, url, referer=None):
+            calls.append(url)
+            return 200, base + "/member.php?mod=register", "<html>注册</html>".encode("utf-8")
+
+        calls.clear()
+        with patch.object(p, "_http_get", side_effect=fake_login):
+            res2 = p.search_torrents(site={}, keyword="登录词", mtype="电视剧", page=0)
+        self.assertEqual(res2, [])
+        self.assertIn("Cookie", p._last_status["tv"])
+        self.assertEqual(p._search_cache, {})
+
+    def test_expired_first_page_cache_refreshes_searchid(self):
+        p = self._plugin()
+        base = p._site_cfg("movie")[0]
+        calls = []
+        body = f"<ul>{LI_MOVIE_NORMAL}</ul>".encode("gb18030")
+
+        def fake_http(site_key, url, referer=None):
+            calls.append(url)
+            if "searchid=777" in url and "page=2" in url:
+                return 200, url, body
+            return 200, base + "/search.php?mod=forum&searchid=777&searchsubmit=yes", body
+
+        with patch.object(p, "_http_get", side_effect=fake_http):
+            first = p._search_one_site("movie", "生化危机", 1)
+            self.assertEqual(len(first), 1)
+            key = ("movie", "生化危机".casefold(), 1)
+            exp, items, sid = p._search_cache[key]
+            self.assertEqual(sid, "777")
+            p._search_cache[key] = (time.monotonic() - 5, items, sid)
+            calls.clear()
+            res = p._search_one_site("movie", "生化危机", 2)
+        self.assertEqual(len(res), 1)
+        first_page_calls = [u for u in calls if "srchtxt=" in u]
+        self.assertEqual(len(first_page_calls), 1, "第 1 页缓存过期后必须重搜拿到新 searchid")
+        self.assertTrue(any("searchid=777" in u and "page=2" in u for u in calls))
+
+    def test_page_meta_bounded_and_pruned(self):
+        p = self._plugin()
+        for i in range(400):
+            p._set_page_meta(("tv", f"kw{i}", 1), i, True)
+        self.assertLessEqual(len(p._page_meta), 300)
+        self.assertIn(("tv", "kw399", 1), p._page_meta)
+        p._page_meta.clear()
+        p._set_page_meta(("tv", "orphan", 1), 1, True)
+        p._store_cache(("tv", "kw", 1), [{"tid": "1"}], None, meta=(1, False))
+        self.assertNotIn(("tv", "orphan", 1), p._page_meta)
+        self.assertIn(("tv", "kw", 1), p._page_meta)
+
+    def test_page_meta_trim_removes_paired_search_cache(self):
+        p = self._plugin()
+        for i in range(300):
+            p._store_cache(("tv", f"kw{i}", 1), [{"tid": str(i)}], None, meta=(1, True))
+        self.assertEqual(len(p._search_cache), 300)
+        self.assertEqual(len(p._page_meta), 300)
+        # 第 301 条 meta（无对应缓存）到达上限时，裁剪最老一对 meta+cache，保持 meta ⊆ cache 同步
+        p._set_page_meta(("tv", "page2-fallback", 2), 0, False)
+        self.assertLessEqual(len(p._page_meta), 300)
+        self.assertLessEqual(len(p._search_cache), 300)
+        for k in list(p._page_meta.keys()):
+            if k == ("tv", "page2-fallback", 2):
+                continue  # 该键本就是无缓存的 page-2 fallback 元数据
+            self.assertIn(k, p._search_cache, f"meta {k} 对应的缓存不应被单方面裁剪")
+        self.assertIn(("tv", "page2-fallback", 2), p._page_meta)
+        self.assertNotIn(("tv", "kw0", 1), p._search_cache)
+
     def test_package_metadata_consistent(self):
         import json
 
@@ -558,14 +1013,15 @@ class TestPluginContract(unittest.TestCase):
         self.assertTrue(urls[0].endswith("aid=tor1"))
         self.assertEqual(len(urls), 4)
 
-        # api_torrent skips image attachments and returns the .torrent (4th link in raw HTML)
+        # api_torrent 只探测非图片附件（nothumb=yes 图片附件不请求），优先取 tor1 种子
         p = self._plugin()
         sample = _make_sample_torrent()
-        thread_html = html.replace("aid=tor1", "aid=tor1&nothumb=yes")
+        requested = []
 
-        def fake_get(site_key, url, referer=None):
+        def fake_get(site_key, url, referer=None, max_bytes=0, **kwargs):
+            requested.append(url)
             if "viewthread" in url:
-                return 200, url, thread_html.encode("utf-8")
+                return 200, url, html.encode("utf-8")
             if "aid=img" in url:
                 return 200, url, b"\xff\xd8\xff\xe0fake-jpeg-bytes"
             if "aid=tor1" in url:
@@ -578,6 +1034,61 @@ class TestPluginContract(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.media_type, "application/x-bittorrent")
         self.assertTrue(m.is_valid_torrent_bytes(resp.body))
+        self.assertFalse(any("aid=img" in u for u in requested), "图片附件不应被请求")
+        self.assertEqual([u for u in requested if "mod=attachment" in u].__len__(), 1)
+
+    def test_api_torrent_attachment_nothumb_fallback_and_dedupe(self):
+        p = self._plugin()
+        sample = _make_sample_torrent()
+        # 只有图片附件（nothumb=yes）时 seeds 为空 -> 回退 att_urls；其中含仅大小写不同的重复链接
+        html = (
+            '<a href="forum.php?mod=attachment&amp;aid=9&amp;nothumb=yes">1</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=9&amp;nothumb=YES">1dup</a>'
+            '<a href="forum.php?mod=attachment&amp;aid=10&amp;nothumb=yes">2</a>'
+        )
+        att_urls = []
+
+        def fake_get(site_key, url, referer=None, max_bytes=0, **kwargs):
+            if "viewthread" in url:
+                return 200, url, html.encode("utf-8")
+            if "mod=attachment" in url:
+                att_urls.append(url)
+                if "aid=9" in url:
+                    return 200, url, b"\xff\xd8not-a-torrent"
+                if "aid=10" in url:
+                    return 200, url, sample
+            return 404, url, b""
+
+        with patch.object(p, "_http_get", side_effect=fake_get), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp = p.api_torrent("movie", "79129", **_signed_api_args(p, "movie", "79129"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.media_type, "application/x-bittorrent")
+        self.assertEqual(len(att_urls), 2, f"重复附件必须按去重键跳过：{att_urls}")
+        self.assertTrue(att_urls[0].endswith("aid=9&nothumb=yes"))
+        self.assertTrue(att_urls[1].endswith("aid=10&nothumb=yes"))
+
+    def test_api_torrent_attachment_candidates_capped_at_three(self):
+        p = self._plugin()
+        links = "".join(
+            f'<a href="forum.php?mod=attachment&amp;aid=t{i}">t{i}</a>' for i in range(1, 6)
+        )
+        att_urls = []
+
+        def fake_get(site_key, url, referer=None, max_bytes=0, **kwargs):
+            if "viewthread" in url:
+                return 200, url, links.encode("utf-8")
+            if "mod=attachment" in url:
+                att_urls.append(url)
+                return 200, url, b"d4:notator"
+            return 404, url, b""
+
+        with patch.object(p, "_http_get", side_effect=fake_get), \
+             patch.object(p, "_callback_base_url", return_value=("http://127.0.0.1:3001", "TOKEN")):
+            resp = p.api_torrent("movie", "79129", **_signed_api_args(p, "movie", "79129"))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(len(att_urls), 3, "附件候选探测最多 3 个")
+        self.assertEqual([u.split("aid=")[-1].split("&")[0] for u in att_urls], ["t1", "t2", "t3"])
 
 
 class _FakeRow:
@@ -1079,6 +1590,240 @@ class TestSiteMode(unittest.TestCase):
         p.on_resource_download(ev15)
         self.assertEqual(data15.context.torrent_info.site_downloader, "bt")
         self.assertEqual(data15.options["save_path"], "/downloads/qb2/电影")
+
+
+    def test_cookie_source_prefers_site_row_and_syncs_on_digest_change(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p = self._enable()
+            tv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+            plugin_cookie = tv_row.cookie
+            self.assertTrue(plugin_cookie)
+            self.assertEqual(p._effective_cookie("tv"), plugin_cookie)
+            self.assertEqual(p._cookie_hashes.get("tv"), m._cookie_digest(plugin_cookie))
+
+            # 用户在站点管理里手改 Cookie：插件 Cookie 未变时再次保存配置不得覆盖
+            _FakeSiteOper().update(tv_row.id, {"cookie": "row_tv=9; row_sid=8"})
+            p2 = m.PthdtvSource()
+            p2.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": plugin_cookie, "cookie_movie": "c=d"})
+            self.assertEqual(tv_row.cookie, "row_tv=9; row_sid=8")
+            self.assertEqual(p2._effective_cookie("tv"), "row_tv=9; row_sid=8")
+
+            # 插件 Cookie 变了：覆盖同步站点行并更新摘要
+            p3 = m.PthdtvSource()
+            p3.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "plugin_tv=3; tv_sid=b", "cookie_movie": "c=d"})
+            self.assertEqual(tv_row.cookie, "plugin_tv=3; tv_sid=b")
+            self.assertEqual(p3._cookie_hashes.get("tv"), m._cookie_digest("plugin_tv=3; tv_sid=b"))
+
+            # 运行时 _get_session 使用生效 Cookie（站点行值优先）
+            _FakeSiteOper().update(tv_row.id, {"cookie": "row_tv=9; row_sid=8"})
+
+            class _CookieJar:
+                def __init__(self):
+                    self.calls = []
+
+                def set(self, k, v, domain=None):
+                    self.calls.append((k, v, domain))
+
+            class _Sess:
+                def __init__(self):
+                    self.headers = {}
+                    self.cookies = _CookieJar()
+
+                def close(self):
+                    pass
+
+            with patch.dict(sys.modules, {"requests": types.SimpleNamespace(Session=_Sess)}):
+                sess = p3._get_session("tv")
+            self.assertEqual(sess.cookies.calls[0][:2], ("row_tv", "9"))
+
+    def test_domain_change_reuses_row_and_deactivates_stale(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p = self._enable()
+            tv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+            old_id = tv_row.id
+            old_domain = tv_row.domain
+            new_base = "https://newtv.baidubaidu.win"
+            p.init_plugin({"enabled": True, "site_mode": True, "tv_base": new_base,
+                           "cookie_tv": tv_row.cookie, "cookie_movie": "c=d"})
+            self.assertEqual(len([r for r in _FakeSiteOper.rows if r.name == "高清剧集网"]), 1, "改域名不应新增第二条同名站点")
+            self.assertEqual(tv_row.id, old_id)
+            self.assertEqual(tv_row.domain, "newtv.baidubaidu.win")
+            self.assertEqual(tv_row.url, new_base + "/")
+            self.assertTrue(tv_row.is_active)
+
+            stale = _FakeRow(id=777, name="高清剧集网", domain=old_domain, url="https://" + old_domain + "/",
+                             is_active=True, pri=10, cookie="", downloader="bt")
+            _FakeSiteOper.rows.append(stale)
+            p.init_plugin({"enabled": True, "site_mode": True, "tv_base": new_base,
+                           "cookie_tv": tv_row.cookie, "cookie_movie": "c=d"})
+            self.assertFalse(stale.is_active)
+            self.assertIn(old_domain, p._deactivated_by_us)
+
+    def test_domain_change_reuse_prefers_active_row_over_stale_duplicate(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p0 = self._enable()
+            tv0 = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+            default_tv_domain = tv0.domain
+            default_tv_base = m.SITES["tv"]["default_base"]
+            # 历史库里的同名重复行：id=50 旧域名（排在前面），id=100 当前域名 active
+            _FakeSiteOper.reset()
+            _FakeSiteOper.next_id = 200
+            _FakeSiteOper.rows.append(_FakeRow(
+                id=50, name="高清剧集网", domain="oldtv.baidubaidu.win",
+                url="https://oldtv.baidubaidu.win/", is_active=True, pri=3,
+                cookie="stale_cookie=1", downloader="bt",
+            ))
+            _FakeSiteOper.rows.append(_FakeRow(
+                id=100, name="高清剧集网", domain=default_tv_domain,
+                url=default_tv_base + "/", is_active=True, pri=10,
+                cookie="old_plugin_cookie=1", downloader="bt",
+            ))
+            plugin_cookie = "plugin_tv=1"
+            p1 = m.PthdtvSource()
+            p1.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": plugin_cookie, "cookie_movie": "mv_cookie=1"})
+            active_row = _FakeSiteOper().get(100)
+            self.assertEqual(active_row.cookie, plugin_cookie)
+            self.assertEqual(active_row.domain, default_tv_domain)
+            self.assertFalse(_FakeSiteOper().get(50).is_active, "首次同步应停用同名残留 id=50")
+            self.assertIn("oldtv.baidubaidu.win", p1._deactivated_by_us)
+
+            # 改 tv_base：按名称复用行必须选 active 的 id=100，不能选到历史残留 id=50（否则 cookie 会沿用过期值）
+            new_base = "https://newtv.baidubaidu.win"
+            p2 = m.PthdtvSource()
+            p2.init_plugin({"enabled": True, "site_mode": True, "tv_base": new_base,
+                            "cookie_tv": plugin_cookie, "cookie_movie": "mv_cookie=1"})
+            self.assertEqual(p2._site_ids.get("tv"), 100, "应复用 active 的现存行")
+            self.assertEqual(active_row.domain, "newtv.baidubaidu.win")
+            self.assertEqual(active_row.url, new_base + "/")
+            self.assertTrue(active_row.is_active)
+            stale_row = _FakeSiteOper().get(50)
+            self.assertFalse(stale_row.is_active)
+            self.assertEqual(stale_row.domain, "oldtv.baidubaidu.win")
+            self.assertEqual(p2._effective_cookie("tv"), plugin_cookie, "生效 Cookie 不能是残留行的过期值")
+
+    def test_teardown_deactivates_rows_matched_by_hostname(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p = self._enable()
+            tv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+            _FakeSiteOper().update(tv_row.id, {"name": "自定义剧集", "domain": "weird.example"})
+            p.init_plugin({"enabled": False, "site_mode": True, "cookie_tv": tv_row.cookie, "cookie_movie": "c=d"})
+            self.assertFalse(tv_row.is_active)
+            self.assertIn("weird.example", p._deactivated_by_us)
+
+    def test_stop_service_keeps_parser_without_db_change(self):
+        p = self._enable()
+        self.assertIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertIs(m._ACTIVE_PLUGIN, p)
+        rows_before = [(r.domain, r.is_active) for r in _FakeSiteOper.rows]
+        p.stop_service()
+        # 停用路径（remove_plugin）下站点行仍 active：保留 parser 注册，避免宿主落到通用 SiteSpider；
+        # 活动实例已置空，PthdtvSpider.search 会明确报错且不发请求。
+        self.assertIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertIn("PthdtvSpider", self.idx_mod._SPECIALIZED_SEARCH_ARGUMENTS)
+        self.assertIsNone(m._ACTIVE_PLUGIN)
+        self.assertEqual([(r.domain, r.is_active) for r in _FakeSiteOper.rows], rows_before)
+        merged = _FakeSitesHelper().get_indexers()
+        tv_site = next(v for v in merged if v["pthdtv_site_key"] == "tv")
+        with patch.object(p, "_http_get", side_effect=AssertionError("停用后不得发请求")):
+            sp = m.PthdtvSpider(tv_site)
+            err, res = sp.search(keyword="末日", page=0)
+        self.assertTrue(err)
+        self.assertEqual(res, [])
+        self.assertIn("未在站点管理模式下启用", sp.error_detail or "")
+
+    def test_teardown_deactivates_rows_matched_by_name_or_domain_only(self):
+        kv = {}
+        with patch.object(m._PluginBase, "get_data", lambda self, key, **kw: kv.get(key), create=True), \
+             patch.object(m._PluginBase, "save_data", lambda self, key, value, **kw: kv.__setitem__(key, value), create=True):
+            p = self._enable()
+            tv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+            mv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清电影网")
+            # 仅站点名命中：domain 与 url 都改成无关域名，只能靠 name 分支停用
+            _FakeSiteOper().update(tv_row.id, {
+                "name": "高清剧集网",
+                "domain": "weird-name.example",
+                "url": "https://weird-name.example/",
+            })
+            # 仅 domain 命中：name 改掉、url 指向无关主机，但 domain 仍是当前站点的 domain key
+            mv_key = m._resolve_site_domain_key(m.SITES["movie"]["default_base"])
+            _FakeSiteOper().update(mv_row.id, {
+                "name": "自定义电影",
+                "domain": mv_key,
+                "url": "https://unrelated-host.example/",
+            })
+            p.init_plugin({"enabled": False, "site_mode": True, "cookie_tv": tv_row.cookie, "cookie_movie": mv_row.cookie})
+            self.assertFalse(tv_row.is_active, "站名命中（名在 SITE_LABELS）应被停用")
+            self.assertFalse(mv_row.is_active, "domain key 命中应被停用")
+            self.assertIn("weird-name.example", p._deactivated_by_us)
+            self.assertIn(mv_key, p._deactivated_by_us)
+
+    def test_reload_domain_hook_unwraps_old_wrapper(self):
+        def real_orig(url):
+            return "orig:" + m._extract_hostname(url)
+
+        def old_wrapper(url):
+            return "old:" + m._extract_hostname(url)
+
+        old_wrapper._pthdtv_orig = real_orig
+        m._PATCHED_DOMAIN_OWNER = None
+        m._ORIG_GET_SITE_DOMAIN = None
+        self.idx_mod.IndexerModule.get_site_domain = staticmethod(old_wrapper)
+        m._install_domain_hook(self.idx_mod.IndexerModule)
+        self.assertIs(m._ORIG_GET_SITE_DOMAIN, real_orig, "重载后必须解包到真正的原函数")
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://m-team.cc/"), "orig:m-team.cc")
+        m._EXTRA_DOMAIN_HOSTS.add("foo.baidubaidu.win")
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain("https://foo.baidubaidu.win/"), "foo.baidubaidu.win")
+
+    def test_clone_instance_falls_back_to_plugin_source_mode(self):
+        p = self._enable()
+        tv_row = next(r for r in _FakeSiteOper.rows if r.name == "高清剧集网")
+        rows_before = [(r.domain, r.is_active, r.cookie) for r in _FakeSiteOper.rows]
+        c = m.PthdtvSource()
+        c.is_clone = True
+        c.init_plugin({"enabled": True, "site_mode": True, "cookie_tv": "clone=1", "cookie_movie": "clone=2"})
+        self.assertFalse(c._site_mode)
+        self.assertIn("search_torrents", c.get_module())
+        self.assertIs(m._ACTIVE_PLUGIN, p)
+        self.assertIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertEqual(self.idx_mod.IndexerModule.get_site_domain(m.SITES["tv"]["default_base"] + "/"), tv_row.domain)
+        self.assertEqual([(r.domain, r.is_active, r.cookie) for r in _FakeSiteOper.rows], rows_before)
+        c.stop_service()
+        self.assertIs(m._ACTIVE_PLUGIN, p, "分身停止不得摘掉本体的注册")
+        self.assertIn("PthdtvSpider", self.idx_mod.SPIDER_PARSER_CLASSES)
+        self.assertEqual([(r.domain, r.is_active, r.cookie) for r in _FakeSiteOper.rows], rows_before)
+
+    def test_spider_mtype_routing_and_http_error_not_cached(self):
+        p = self._enable()
+        merged = _FakeSitesHelper().get_indexers()
+        tv_site = next(v for v in merged if v["pthdtv_site_key"] == "tv")
+        mv_site = next(v for v in merged if v["pthdtv_site_key"] == "movie")
+        with patch.object(p, "_http_get", side_effect=AssertionError("类型不匹配不应发起请求")):
+            self.assertEqual(m.PthdtvSpider(tv_site).search(keyword="片", mtype="电影", page=0), (False, []))
+            self.assertEqual(m.PthdtvSpider(mv_site).search(keyword="片", mtype="电视剧", page=0), (False, []))
+
+        with patch.object(p, "_http_get", return_value=(503, "https://x/search.php", b"busy")):
+            sp = m.PthdtvSpider(tv_site)
+            err, res = sp.search(keyword="末日", page=0)
+        self.assertTrue(err)
+        self.assertEqual(res, [])
+        self.assertIn("503", sp.error_detail or "")
+        self.assertEqual(p._search_cache, {})
+
+        base = m.SITES["tv"]["default_base"]
+        with patch.object(p, "_http_get", return_value=(200, base + "/member.php?mod=register", b"<html>reg</html>")):
+            sp2 = m.PthdtvSpider(tv_site)
+            err2, res2 = sp2.search(keyword="末日", page=0)
+        self.assertTrue(err2)
+        self.assertIn("Cookie", sp2.error_detail or "")
+        self.assertEqual(p._search_cache, {})
 
 
 if __name__ == "__main__":
